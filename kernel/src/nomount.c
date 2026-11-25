@@ -11,6 +11,23 @@
 
 /** UID gating **/
 static bool nm_block_isolated_uids = false;
+static DEFINE_STATIC_KEY_FALSE(nm_uid_check_key);
+
+static __always_inline bool nm_uid_check_live(void)
+{
+    return static_branch_unlikely(&nm_uid_check_key);
+}
+
+static inline void nm_uid_check_arm(void)
+{
+    if (!nm_uid_check_live()) static_branch_enable(&nm_uid_check_key);
+}
+
+static inline void nm_uid_check_disarm(void)
+{
+    if (nm_uid_check_live() && !rcu_access_pointer(nm_uids)) static_branch_disable(&nm_uid_check_key);
+}
+
 static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
 {
     struct nm_uid_array *arr;
@@ -20,7 +37,7 @@ static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
         if (app_id >= 90000U && app_id <= 99999U) return true;
     }
 
-    if (likely(!(arr = rcu_dereference(nm_uids))))
+    if (likely(!nm_uid_check_live() || !(arr = rcu_dereference(nm_uids))))
         return false;
     if (nm_uid_bloom_test(arr, target_uid)) {
         for (int i = 0; i < arr->count; i++) {
@@ -2298,6 +2315,7 @@ static void nm_clear_state(int clear_flags)
     if (clear_flags & NM_CLEAR_UIDS) {
         struct nm_uid_array *old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex));
         RCU_INIT_POINTER(nm_uids, NULL);
+        nm_uid_check_disarm();
         if (old) kfree_rcu(old, rcu);
     }
     if (clear_flags & NM_CLEAR_RULES) {
@@ -2337,6 +2355,7 @@ static __always_inline int nm_uid_add(uid_t target)
     }
     new_arr->uids[count] = target;
     nm_uid_bloom_set(new_arr, target);
+    nm_uid_check_arm();
     rcu_assign_pointer(nm_uids, new_arr);
     if (old) kfree_rcu(old, rcu);
     return 0;
@@ -2362,6 +2381,7 @@ static __always_inline int nm_uid_del(uid_t target)
     }
 
     rcu_assign_pointer(nm_uids, new_arr);
+    nm_uid_check_disarm();
     kfree_rcu(old, rcu);
     return 0;
 }
