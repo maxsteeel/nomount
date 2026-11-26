@@ -83,7 +83,6 @@ struct nm_sop {
 struct nm_inode_info {
     struct path r_path;
     union { struct nm_dir_node *dir_node; struct nm_leaf *leaf; const void *node; };
-    struct file *r_file;
     bool opaque;
     bool backing_child;
     struct rcu_head rcu;
@@ -463,6 +462,21 @@ static bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operation
 
 static inline umode_t nm_visible_mode(umode_t mode) {
     return mode & ~(S_ISUID | S_ISGID);
+}
+
+static bool nm_can_read_direct(struct inode *inode, struct file *file, struct inode *r_inode)
+{
+    if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || IS_ENCRYPTED(r_inode))
+        return false;
+#ifdef IS_VERITY
+    if (IS_VERITY(r_inode)) return false;
+#endif
+    unsigned long m = r_inode->i_sb->s_magic;
+    return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+        || m == EROFS_SUPER_MAGIC_V1
+#endif
+        ;
 }
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
