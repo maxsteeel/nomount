@@ -126,7 +126,6 @@ struct nm_rule_array {
 };
 
 struct nm_leaf {
-    struct path anchor;
     struct nm_rule_array __rcu *rules;
     struct nm_dir_node *this_dir;
     struct nm_dir_node *parent_dir;
@@ -135,6 +134,7 @@ struct nm_leaf {
     u16 v_len;
     u16 child_len;
     bool native_file;
+    bool has_anchor;
     u16 child_hash;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_leaf *next; struct rcu_head rcu; };

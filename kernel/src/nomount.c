@@ -1735,8 +1735,8 @@ static void nm_resolve_anchor_locked(struct nm_leaf *leaf)
     }
 
     leaf->v_ino = inode->i_ino;
+    leaf->has_anchor = true;
     d_drop(anchor.dentry);
-    leaf->anchor = anchor;
 
     if (inode->i_op != &nm_dir_iops) {
         ops = nm_get_nm_iop(smp_load_acquire(&inode->i_op));
@@ -1747,6 +1747,7 @@ static void nm_resolve_anchor_locked(struct nm_leaf *leaf)
             atomic_inc(&dir->refs);
         }
     }
+    path_put(&anchor);
 }
 
 static struct nm_rule_array nm_virtual_parent_rules = {
@@ -1812,7 +1813,6 @@ static int nm_prune_empty_virtual_dirs_locked(struct nm_dir_node *dir)
 
 static void nm_free_leaf(struct nm_leaf *leaf, bool deferred)
 {
-    if (leaf->anchor.dentry) path_put(&leaf->anchor);
     nm_dir_put(leaf->this_dir);
     nm_dir_put(leaf->parent_dir);
     if (deferred) kfree_rcu(leaf, rcu);
@@ -1970,13 +1970,26 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
 
         if ((parent = nm_find_leaf(target->paths, parent_len, hash))) {
             struct nm_rule *rule = nm_select_rule(parent, uid);
+            struct path anchor;
+            bool have_anchor = false;
+
             if ((rule && !(rule->flags & NM_FLAG_IS_DIR)) || !parent->this_dir) { err = -ENOTDIR; break; }
-            if (parent->anchor.dentry && (err = nm_hijack_dir_ops(parent->this_dir, d_backing_inode(parent->anchor.dentry)))) break;
-            err = nm_inject_child_locked(parent->this_dir, child, name, name_len);
-            if (!err && parent->anchor.dentry) {
-                struct dentry *dentry = nm_hash_and_lookup(parent->anchor.dentry, &(struct qstr)QSTR_INIT(name, name_len));
+            if (parent->has_anchor) {
+                if (kern_path(parent->paths, LOOKUP_FOLLOW, &anchor)) { err = -ENOENT; break; }
+                if (nm_unwrap_virtual_backing(&anchor)) { path_put(&anchor); err = -ENOENT; break; }
+                have_anchor = true;
+            }
+
+            if (have_anchor && (err = nm_hijack_dir_ops(parent->this_dir, d_backing_inode(anchor.dentry)))) {
+                path_put(&anchor);
+                break;
+            }
+
+            if (!(err = nm_inject_child_locked(parent->this_dir, child, name, name_len)) && have_anchor) {
+                struct dentry *dentry = nm_hash_and_lookup(anchor.dentry, &(struct qstr)QSTR_INIT(name, name_len));
                 if (dentry) { d_drop(dentry); dput(dentry); }
             }
+            if (have_anchor) path_put(&anchor);
             break;
         }
 
