@@ -341,6 +341,14 @@ struct nm_del_hdr {
     #define FLAGS_VAL /* Nothing */
 #endif
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+# define nm_inode_permission(inode, mask) inode_permission(&nop_mnt_idmap, inode, mask)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+# define nm_inode_permission(inode, mask) inode_permission(&init_user_ns, inode, mask)
+#else
+# define nm_inode_permission(inode, mask) inode_permission(inode, mask)
+#endif
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 # define nm_lookup_one_len_unlocked(name, dentry, len) lookup_one_unlocked(&nop_mnt_idmap, &(struct qstr)QSTR_INIT((name), (len)), dentry)
 #else
@@ -355,12 +363,6 @@ struct nm_del_hdr {
 #ifndef DCACHE_DONTCACHE
 # define DCACHE_DONTCACHE 0
 #endif
-
-static bool nm_backing_gone(struct dentry *d)
-{
-    struct inode *inode = READ_ONCE(d->d_inode);
-    return !inode || inode->i_nlink == 0;
-}
 
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
