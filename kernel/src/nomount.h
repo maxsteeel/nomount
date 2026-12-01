@@ -48,6 +48,10 @@ static DEFINE_MUTEX(nm_mutex);
 static LIST_HEAD(nm_sb_list);
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_leaf *nm_retired_leaves;
+static bool nm_shutdown_released;
+
+static void nm_reclaim(struct work_struct *work);
+static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
 
 /* * Helpers to dynamically calculate the memory address of the strings / structs */
 #define nm_get_child_name(leaf) ((leaf)->paths + (leaf)->v_len - (leaf)->child_len)
@@ -148,15 +152,6 @@ struct nm_rule_info {
     struct nm_leaf *leaf;
 };
 
-#define NM_UID_BLOOM_WORDS 16
-
-struct nm_uid_array {
-    struct rcu_head rcu;
-    int count;
-    u64 bloom_mask[NM_UID_BLOOM_WORDS];
-    uid_t uids[];
-};
-
 static inline struct nm_child *nm_entries(struct nm_child_array *arr)
 {
     uintptr_t p = (uintptr_t)arr->starts + arr->bucket_slots * sizeof(u32);
@@ -178,6 +173,24 @@ static inline u32 nm_child_bucket(struct nm_child_array *arr, u32 hash)
     return (hash >> 5) & (arr->bucket_slots - 2);
 }
 
+#define NM_UID_BLOOM_WORDS 16
+
+struct nm_uid_array {
+    struct rcu_head rcu;
+    int count;
+    u64 bloom_mask[NM_UID_BLOOM_WORDS];
+    uid_t uids[];
+};
+
+static __always_inline void nm_uid_bloom_set(struct nm_uid_array *arr, uid_t uid)
+{
+    arr->bloom_mask[(uid >> 6) & (NM_UID_BLOOM_WORDS - 1)] |= 1ULL << (uid & 63);
+}
+static __always_inline bool nm_uid_bloom_test(struct nm_uid_array *arr, uid_t uid)
+{
+    return !!(arr->bloom_mask[(uid >> 6) & (NM_UID_BLOOM_WORDS - 1)] & (1ULL << (uid & 63)));
+}
+
 /*** Operaction Vectors ***/
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static const struct file_operations nm_file_fops_mmap_prepare;
@@ -194,8 +207,9 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
 static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx);
 static void nm_hijacked_put_super(struct super_block *sb);
 static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool injected);
-static void nm_dir_put(struct nm_dir_node *dir_node);
+static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
 static void nm_leaf_put(struct nm_leaf *leaf);
+static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
@@ -235,64 +249,8 @@ static inline u32 nm_unpack_pos(loff_t pos) {
     return (u32)pos;
 }
 
-/* --- UIDs Array RCU Management --- */
-static __always_inline void nm_uid_bloom_set(struct nm_uid_array *arr, uid_t uid)
-{
-    arr->bloom_mask[(uid >> 6) & (NM_UID_BLOOM_WORDS - 1)] |= 1ULL << (uid & 63);
-}
-static __always_inline bool nm_uid_bloom_test(struct nm_uid_array *arr, uid_t uid)
-{
-    return !!(arr->bloom_mask[(uid >> 6) & (NM_UID_BLOOM_WORDS - 1)] & (1ULL << (uid & 63)));
-}
-
-static inline int nm_uid_add(uid_t target)
-{
-    struct nm_uid_array *old, *new_arr;
-    int count = 0;
-
-    if ((old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex)))) {
-        for (int i = 0; i < (count = old->count); i++) if (old->uids[i] == target) return -EEXIST;
-    }
-
-    if (!(new_arr = kmalloc(sizeof(*new_arr) + (count + 1) * sizeof(uid_t), GFP_KERNEL)))
-        return -ENOMEM;
-
-    new_arr->count = count + 1;
-    if (old) {
-        memcpy(new_arr->uids, old->uids, count * sizeof(uid_t));
-        memcpy(new_arr->bloom_mask, old->bloom_mask, sizeof(new_arr->bloom_mask));
-    } else {
-        memset(new_arr->bloom_mask, 0, sizeof(new_arr->bloom_mask));
-    }
-    new_arr->uids[count] = target;
-    nm_uid_bloom_set(new_arr, target);
-    rcu_assign_pointer(nm_uids, new_arr);
-    if (old) kfree_rcu(old, rcu);
-    return 0;
-}
-
-static inline int nm_uid_del(uid_t target)
-{
-    struct nm_uid_array *old, *new_arr = NULL;
-    int count, target_idx = -1;
-
-    if (!(old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex)))) return -ENOENT;
-    for (int i = 0; i < (count = old->count); i++) if (old->uids[i] == target) { target_idx = i; break; }
-    if (target_idx < 0) return -ENOENT;
-
-    if (count > 1) {
-        if (!(new_arr = kmalloc(sizeof(*new_arr) + (count - 1) * sizeof(uid_t), GFP_KERNEL))) return -ENOMEM;
-        new_arr->count = count - 1;
-        if (target_idx > 0) memcpy(new_arr->uids, old->uids, target_idx * sizeof(uid_t));
-        if (target_idx < count - 1) memcpy(new_arr->uids + target_idx, old->uids + target_idx + 1, (count - target_idx - 1) * sizeof(uid_t));
-        memset(new_arr->bloom_mask, 0, sizeof(new_arr->bloom_mask));
-        for (int i = 0; i < new_arr->count; i++)
-            nm_uid_bloom_set(new_arr, new_arr->uids[i]);
-    }
-
-    rcu_assign_pointer(nm_uids, new_arr);
-    kfree_rcu(old, rcu);
-    return 0;
+static __always_inline u32 nm_child_frag(u32 hash) {
+    return (hash >> 16) & 0xFFFF;
 }
 
 /* ============================ */
@@ -399,6 +357,19 @@ struct nm_del_hdr {
 # define DCACHE_DONTCACHE 0
 #endif
 
+static bool nm_backing_gone(struct dentry *d)
+{
+    struct inode *inode = READ_ONCE(d->d_inode);
+    return !inode || inode->i_nlink == 0;
+}
+
+static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
+{
+    loff_t size = i_size_read(r_inode);
+    if (unlikely(i_size_read(v_inode) != size))
+        i_size_write(v_inode, size);
+}
+
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -428,6 +399,10 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
         return fop->iterate(file, ctx);
 #endif
     return -ENOTDIR;
+}
+
+static inline u32 nm_name_hash(const char *name, size_t len) {
+    return full_name_hash((const void *)(unsigned long)NM_MAGIC_SIG, name, len);
 }
 
 static inline struct dentry *nm_hash_and_lookup(struct dentry *dir, struct qstr *n) {
@@ -480,6 +455,14 @@ static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, 
 
 static inline bool nm_inode_is_virtual(struct inode *inode) {
     return inode->i_op == &nm_file_iops || inode->i_op == &nm_dir_iops;
+}
+
+static bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operations *dop) {
+    return dop == &nm_dops || (iop && dop == &iop->fake_dops);
+}
+
+static inline umode_t nm_visible_mode(umode_t mode) {
+    return mode & ~(S_ISUID | S_ISGID);
 }
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
