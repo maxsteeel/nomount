@@ -953,20 +953,17 @@ static long nm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long a
 static ssize_t nm_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_info *pipe,
                               size_t len, unsigned int flags)
 {
-    struct file *real_file = in->private_data, *tmp = NULL;
-    ssize_t ret = -EINVAL;
+    struct file *real_file = in->private_data;
 
     if (!real_file) {
-        struct nm_inode_info *info = READ_ONCE(file_inode(in)->i_private);
-        if (!info || !info->r_path.dentry) return -EINVAL;
-        tmp = dentry_open(&info->r_path, O_RDONLY, in->f_cred);
-        if (IS_ERR(tmp)) return PTR_ERR(tmp);
-        real_file = tmp;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+        return filemap_splice_read(in, ppos, pipe, len, flags);
+#else
+        return generic_file_splice_read(in, ppos, pipe, len, flags);
+#endif
     }
-    if (real_file->f_op->splice_read)
-        ret = real_file->f_op->splice_read(real_file, ppos, pipe, len, flags);
-    if (tmp) fput(tmp);
-    return ret;
+    if (!real_file->f_op->splice_read) return -EINVAL;
+    return real_file->f_op->splice_read(real_file, ppos, pipe, len, flags);
 }
 
 static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
@@ -981,7 +978,8 @@ static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
 static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
     struct file *real_file = file->private_data;
-    if (!real_file || !real_file->f_op->fsync) return -EINVAL;
+    if (!real_file) return file_write_and_wait_range(file, start, end);
+    if (!real_file->f_op->fsync) return -EINVAL;
     return real_file->f_op->fsync(real_file, start, end, datasync);
 }
 
