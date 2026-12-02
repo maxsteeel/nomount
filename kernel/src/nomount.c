@@ -1974,10 +1974,9 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
             bool have_anchor = false;
 
             if ((rule && !(rule->flags & NM_FLAG_IS_DIR)) || !parent->this_dir) { err = -ENOTDIR; break; }
-            if (parent->has_anchor) {
-                if (kern_path(parent->paths, LOOKUP_FOLLOW, &anchor)) { err = -ENOENT; break; }
-                if (nm_unwrap_virtual_backing(&anchor)) { path_put(&anchor); err = -ENOENT; break; }
-                have_anchor = true;
+            if (parent->has_anchor && !kern_path(parent->paths, LOOKUP_FOLLOW, &anchor)) {
+                if (nm_unwrap_virtual_backing(&anchor)) path_put(&anchor);
+                else have_anchor = true;
             }
 
             if (have_anchor && (err = nm_hijack_dir_ops(parent->this_dir, d_backing_inode(anchor.dentry)))) {
