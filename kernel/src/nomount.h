@@ -16,6 +16,9 @@
 #include <linux/highmem.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#include <linux/fscrypt.h>
+#endif
 
 #define NOMOUNT_BASE_VERSION "23"
 #ifdef NOMOUNT_COMMIT_COUNT
@@ -364,6 +367,10 @@ struct nm_del_hdr {
 # define DCACHE_DONTCACHE 0
 #endif
 
+#ifndef IS_ENCRYPTED
+# define IS_ENCRYPTED(inode) false
+#endif
+
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
     loff_t size = i_size_read(r_inode);
@@ -466,9 +473,22 @@ static inline umode_t nm_visible_mode(umode_t mode) {
     return mode & ~(S_ISUID | S_ISGID);
 }
 
+static inline bool nm_fscrypt_has_encryption_key(const struct inode *inode)
+{
+#if IS_ENABLED(CONFIG_FS_ENCRYPTION)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+    return fscrypt_get_inode_info(inode) != NULL;
+ #else
+    return READ_ONCE(inode->i_crypt_info) != NULL;
+ #endif
+#else
+    return false;
+#endif
+}
+
 static bool nm_can_read_direct(struct inode *inode, struct file *file, struct inode *r_inode)
 {
-    if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || IS_ENCRYPTED(r_inode))
+    if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
 #ifdef IS_VERITY
     if (IS_VERITY(r_inode)) return false;
