@@ -11,20 +11,41 @@
 
 /** UID gating **/
 static bool nm_block_isolated_uids = false;
-static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
+static DEFINE_STATIC_KEY_FALSE(nm_uid_check_key);
+
+static __always_inline bool nm_uid_check_live(void)
+{
+    return static_branch_unlikely(&nm_uid_check_key);
+}
+
+static inline void nm_uid_check_arm(void)
+{
+    if (!nm_uid_check_live()) static_branch_enable(&nm_uid_check_key);
+}
+
+static inline void nm_uid_check_disarm(void)
+{
+    if (nm_uid_check_live() && !rcu_access_pointer(nm_uids)) static_branch_disable(&nm_uid_check_key);
+}
+
+static __always_inline bool nm_is_isolated_uid_blocked(uid_t target_uid)
+{
+    if (unlikely(READ_ONCE(nm_block_isolated_uids))) {
+        uid_t app_id = target_uid % 100000U;
+        return app_id >= 90000U && app_id <= 99999U;
+    }
+    return false;
+}
+
+static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
 {
     struct nm_uid_array *arr;
 
-    if (unlikely(READ_ONCE(nm_block_isolated_uids))) {
-        uid_t app_id = target_uid % 100000U;
-        if (app_id >= 90000U && app_id <= 99999U) return true;
-    }
+    if (nm_is_isolated_uid_blocked(target_uid)) return true;
 
-    if (likely(!rcu_access_pointer(nm_uids)))
+    if (likely(!nm_uid_check_live() || !(arr = rcu_dereference(nm_uids))))
         return false;
-
-    rcu_guard();
-    if ((arr = rcu_dereference(nm_uids)) && nm_uid_bloom_test(arr, target_uid)) {
+    if (nm_uid_bloom_test(arr, target_uid)) {
         for (int i = 0; i < arr->count; i++) {
             if (arr->uids[i] == target_uid)
                 return true;
@@ -34,6 +55,18 @@ static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
 }
 
 /** Leaf and rule lookup **/
+static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
+{
+    bool blocked;
+
+    if (likely(!nm_uid_check_live()))
+        return nm_is_isolated_uid_blocked(target_uid);
+
+    rcu_guard();
+    blocked = nm_is_uid_blocked_rcu(target_uid);
+    return blocked;
+}
+
 static __always_inline bool nm_child_matches(struct nm_leaf *leaf, const char *name, size_t len)
 {
     if (unlikely(!len || leaf->child_len != len)) return false;
@@ -327,7 +360,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                            bound->dir_node ? smp_load_acquire(&bound->dir_node->owner) : NULL;
     if (!leaf || leaf->parent_dir != parent_dir || !nm_child_matches(leaf, name->name, name->len) || !rcu_access_pointer(leaf->rules))
         leaf = nm_find_leaf_in_dir(parent_dir, name->name, name->len);
-    if (leaf && !(uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val))) && (rule = nm_select_rule(leaf, fsuid))) {
+    if (leaf && !(uid_blocked = nm_is_uid_blocked_rcu(fsuid = current_fsuid().val)) && (rule = nm_select_rule(leaf, fsuid))) {
         has_rule = true;
         if (rule->flags & NM_FLAG_WHITEOUT)
             whiteout = true;
@@ -630,7 +663,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         has_leaf = leaf != NULL;
         if (has_leaf) {
             uid_t fsuid = current_fsuid().val;
-            if (likely(!nm_is_uid_blocked(fsuid))) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
+            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
         }
     }
     rcu_read_unlock();
@@ -658,7 +691,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     orig_fop = rcu_dereference(file->f_op);
     if ((nm_fop = nm_get_nm_fop(orig_fop))) {
         orig_fop = nm_fop->orig_fop;
-        if ((d = rcu_dereference(nm_fop->dir_node)) && rcu_access_pointer(d->children) && (READ_ONCE(d->readdir_count) || nm_is_virtual_pos(ctx->pos)) && atomic_inc_not_zero(&d->refs))
+        if ((d = rcu_dereference(nm_fop->dir_node)) && rcu_access_pointer(d->children) && (READ_ONCE(d->readdir_count) || nm_is_virtual_pos(ctx->pos)))
             dir_node = d;
     }
     rcu_read_unlock();
@@ -666,7 +699,6 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     if (unlikely(!orig_fop || !dir_node))
         return orig_fop ? nm_call_iterate(file, ctx, orig_fop) : -ENOTDIR;
     res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, false);
-    nm_dir_put(dir_node);
     return res;
 }
 
@@ -1082,8 +1114,8 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     if (unlikely(!info))
         goto negative_dentry;
 
-    uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val));
     rcu_read_lock();
+    uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
     struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);
     if (leaf && !uid_blocked) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
     rcu_read_unlock();
@@ -2270,6 +2302,7 @@ static void nm_clear_state(int clear_flags)
     if (clear_flags & NM_CLEAR_UIDS) {
         struct nm_uid_array *old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex));
         RCU_INIT_POINTER(nm_uids, NULL);
+        nm_uid_check_disarm();
         if (old) kfree_rcu(old, rcu);
     }
     if (clear_flags & NM_CLEAR_RULES) {
@@ -2309,6 +2342,7 @@ static __always_inline int nm_uid_add(uid_t target)
     }
     new_arr->uids[count] = target;
     nm_uid_bloom_set(new_arr, target);
+    nm_uid_check_arm();
     rcu_assign_pointer(nm_uids, new_arr);
     if (old) kfree_rcu(old, rcu);
     return 0;
@@ -2334,6 +2368,7 @@ static __always_inline int nm_uid_del(uid_t target)
     }
 
     rcu_assign_pointer(nm_uids, new_arr);
+    nm_uid_check_disarm();
     kfree_rcu(old, rcu);
     return 0;
 }

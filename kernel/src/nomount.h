@@ -14,6 +14,7 @@
 #include <linux/exportfs.h>
 #include <linux/key-type.h>
 #include <linux/highmem.h>
+#include <linux/jump_label.h>
 #include <linux/version.h>
 #include <linux/compat.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
