@@ -71,6 +71,8 @@ jobs:
           make TARGET=arm
           make TARGET=x86_64
 
+          mv lkmloader-aarch64 lkmloader-arm64
+
           ../sstrip -z lkmloader-*
           wc -c lkmloader-*
           file lkmloader-*
