@@ -490,15 +490,13 @@ static bool nm_can_read_direct(struct inode *inode, struct file *file, struct in
 {
     if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
-#ifdef IS_VERITY
-    if (IS_VERITY(r_inode)) return false;
-#endif
+
     unsigned long m = r_inode->i_sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
 #endif
-        ;
+        || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
 }
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
