@@ -1914,15 +1914,8 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
 
 static void nm_prepare_native_file(struct nm_leaf *leaf, struct nm_dir_node *dir_node, const struct path *parent, const char *name)
 {
-    switch (parent->dentry->d_sb->s_magic) {
-#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
-    case EROFS_SUPER_MAGIC_V1:
-#endif
-    case SQUASHFS_MAGIC:
-        break;
-    default:
-        return;
-    }
+    if (!nm_is_native_fs_supported(parent->dentry->d_sb)) return;
+
     struct nm_rule_array *rules = rcu_dereference_protected(leaf->rules, lockdep_is_held(&nm_mutex));
     struct nm_rule *rule = &rules->rules[0];
     struct path path;

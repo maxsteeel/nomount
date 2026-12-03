@@ -499,6 +499,20 @@ static bool nm_can_read_direct(struct inode *inode, struct file *file, struct in
         || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
 }
 
+static bool nm_is_native_fs_supported(struct super_block *sb)
+{
+    unsigned long m = sb->s_magic;
+    if (m == SQUASHFS_MAGIC
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+     || m == EROFS_SUPER_MAGIC_V1
+#endif
+     || ((m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && sb_rdonly(sb)))
+        return true;
+
+    return false;
+}
+
+
 static bool nm_is_pseudo_fs(struct super_block *sb)
 {
     switch (sb->s_magic) {
