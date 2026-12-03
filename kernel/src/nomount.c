@@ -850,25 +850,12 @@ static int nm_release(struct inode *inode, struct file *file)
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
-    struct inode *r_inode = real_file ? file_inode(real_file) : file->f_mapping->host;
-    loff_t pos, size;
-
-    switch (whence) {
-    case SEEK_SET: pos = offset; break;
-    case SEEK_CUR: pos = file->f_pos + offset; break;
-    case SEEK_END: pos = i_size_read(r_inode) + offset; break;
-    case SEEK_DATA:
-    case SEEK_HOLE:
-        if (real_file) { if ((pos = vfs_llseek(real_file, offset, whence)) < 0) return pos; break; }
-        size = i_size_read(r_inode);
-        if (offset < 0 || offset >= size) return -ENXIO;
-        pos = (whence == SEEK_DATA) ? offset : size;
-        break;
-    default: return -EINVAL;
+    if (real_file) {
+        loff_t ret = vfs_llseek(real_file, offset, whence);
+        if (ret >= 0) file->f_pos = real_file->f_pos;
+        return ret;
     }
-    if (pos < 0) return -EINVAL;
-    file->f_pos = pos;
-    return pos;
+    return generic_file_llseek(file, offset, whence);
 }
 
 static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
