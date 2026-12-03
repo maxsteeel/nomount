@@ -38,31 +38,35 @@
 #define NM_CLEAR_RULES (1 << 1)
 #define NM_CLEAR_EXIT  (1 << 2)
 
+/* node flags */
+#define NM_NODE_NATIVE_FILE (1 << 0)
+#define NM_NODE_HAS_ANCHOR  (1 << 1)
+
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
 #define nm_info(fmt, ...) printk(KERN_INFO "NoMount: " fmt, ##__VA_ARGS__)
 #define nm_warn(fmt, ...) printk(KERN_WARNING "NoMount: [WARN] " fmt, ##__VA_ARGS__)
 #define nm_err(fmt, ...)  printk(KERN_ERR "NoMount: [ERROR] " fmt, ##__VA_ARGS__)
 
-#define NM_LEAF_HT_BITS 10
+#define NM_NODE_HT_BITS 10
 static struct nm_uid_array __rcu *nm_uids = NULL;
-static DEFINE_HASHTABLE(nm_leaves_ht, NM_LEAF_HT_BITS);
+static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
 static DEFINE_MUTEX(nm_mutex);
 static LIST_HEAD(nm_sb_list);
 static struct nm_rule_array *nm_retired_arrays;
-static struct nm_leaf *nm_retired_leaves;
+static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
 
 static void nm_reclaim(struct work_struct *work);
 static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
 
 /* * Helpers to dynamically calculate the memory address of the strings / structs */
-#define nm_get_child_name(leaf) ((leaf)->paths + (leaf)->v_len - (leaf)->child_len)
+#define nm_node_name(node) ((node)->path + (node)->path_len - (node)->name_len)
 
 struct nm_dir_ops {
     const struct inode_operations *orig_iop;
     const struct file_operations *orig_fop;
-    struct nm_dir_node *dir_node;
+    struct nm_node *node;
     const struct dentry_operations *orig_dops;
 
     struct inode_operations fake_iop;
@@ -85,14 +89,14 @@ struct nm_sop {
 
 struct nm_inode_info {
     struct path r_path;
-    union { struct nm_dir_node *dir_node; struct nm_leaf *leaf; const void *node; };
+    struct nm_node *node;
     bool opaque;
     bool backing_child;
     struct rcu_head rcu;
 };
 
 struct nm_child {
-    struct nm_leaf *leaf;
+    struct nm_node *node;
     u32 hash;
 };
 
@@ -101,15 +105,6 @@ struct nm_child_array {
     int count;
     u16 bucket_slots;
     u32 starts[] __aligned(4);
-};
-
-struct nm_dir_node {
-    struct rcu_head rcu;
-    struct nm_child_array __rcu *children;
-    int readdir_count;
-    atomic_t refs;
-    struct path pinned_path;
-    struct nm_leaf *owner;
 };
 
 struct nm_rule {
@@ -128,20 +123,21 @@ struct nm_rule_array {
     struct nm_rule rules[];
 };
 
-struct nm_leaf {
+struct nm_node {
     struct nm_rule_array __rcu *rules;
-    struct nm_dir_node *this_dir;
-    struct nm_dir_node *parent_dir;
+    struct nm_child_array __rcu *children;
+    struct nm_node *parent;
+    struct path pinned_path;
     unsigned long v_ino;
-    u32 v_hash;
-    u16 v_len;
-    u16 child_len;
-    bool native_file;
-    bool has_anchor;
-    u16 child_hash;
+    int readdir_count;
+    u32 path_hash;
+    u16 path_len;
+    u16 name_len;
+    u16 name_hash;
+    u8 flags;
     atomic_t refs;
-    union { struct hlist_node ht_node; struct nm_leaf *next; struct rcu_head rcu; };
-    char paths[];
+    union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
+    char path[];
 };
 
 struct nm_rule_info {
@@ -150,8 +146,7 @@ struct nm_rule_info {
     unsigned long v_ino;
     unsigned long key;
     struct path r_path;
-    struct nm_dir_node *this_dir;
-    struct nm_leaf *leaf;
+    struct nm_node *node;
 };
 
 static inline struct nm_child *nm_entries(struct nm_child_array *arr)
@@ -210,7 +205,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx);
 static void nm_hijacked_put_super(struct super_block *sb);
 static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool injected);
 static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
-static void nm_leaf_put(struct nm_leaf *leaf);
+static void nm_node_put(struct nm_node *node);
 static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
