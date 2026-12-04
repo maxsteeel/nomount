@@ -2550,18 +2550,18 @@ static int nm_process_payload(unsigned long user_addr)
                 struct nm_rule_hdr h;
                 int err;
                 if ((size_t)(buf_end - buf_ptr) < sizeof(h)) {
-                    if (!payload->status) payload->status = -EINVAL;
+                    if (!payload->status || payload->status == -EEXIST) payload->status = -EINVAL;
                     break;
                 }
                 h = *(struct nm_rule_hdr *)buf_ptr;
                 if (unlikely(!h.v_len || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) ||
                         h.v_len + h.r_len > (size_t)(buf_end - buf_ptr) - sizeof(h)) {
-                    if (!payload->status) payload->status = -EINVAL;
+                    if (!payload->status || payload->status == -EEXIST) payload->status = -EINVAL;
                     break;
                 }
                 buf_ptr += sizeof(h);
                 err = nm_add_rule_locked(buf_ptr, buf_ptr + h.v_len, h.v_len, h.r_len, h.flags, h.uid, h.uid_end, h.deny_start, h.deny_end);
-                if (!payload->status) payload->status = err;
+                if (err && (!payload->status || (payload->status == -EEXIST && err != -EEXIST))) payload->status = err;
                 buf_ptr += (size_t)(h.v_len + h.r_len);
             }
             mutex_unlock(&nm_mutex);
