@@ -456,6 +456,17 @@ static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, 
 #endif
 }
 
+static inline long nm_call_ioctl(struct file *f, unsigned int cmd, unsigned long arg, bool compat) {
+#ifdef CONFIG_COMPAT
+    if (compat) {
+        if (!f->f_op || !f->f_op->compat_ioctl) return -ENOTTY;
+        return f->f_op->compat_ioctl(f, cmd, arg);
+    }
+#endif
+    if (!f->f_op || !f->f_op->unlocked_ioctl) return -ENOTTY;
+    return f->f_op->unlocked_ioctl(f, cmd, arg);
+}
+
 static inline bool nm_inode_is_virtual(struct inode *inode) {
     return inode->i_op == &nm_file_iops || inode->i_op == &nm_dir_iops;
 }
