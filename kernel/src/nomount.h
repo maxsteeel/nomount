@@ -135,6 +135,7 @@ struct nm_node {
     u16 name_len;
     u16 name_hash;
     u8 flags;
+    u8 needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
