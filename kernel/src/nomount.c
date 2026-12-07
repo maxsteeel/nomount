@@ -528,58 +528,58 @@ static inline unsigned char nm_mode_to_dtype(umode_t mode)
 
 static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_node *dir_node, uid_t fsuid, bool native_view)
 {
-	if (!dir_node) return;
+    if (unlikely(!dir_node)) return;
 
-	u32 index = 0;
-	if (nm_is_virtual_pos(ctx->pos)) {
-		index = nm_unpack_pos(ctx->pos);
-		u32 frag = nm_unpack_frag(ctx->pos);
-		if (frag) {
-			rcu_guard();
-			struct nm_child_array *array = rcu_dereference(dir_node->children);
-			if (array) {
-				if (index >= (u32)array->count || nm_child_frag(nm_entries(array)[index].hash) != frag) {
-					for (u32 i = 0; i < (u32)array->count; i++)
-						if (nm_child_frag(nm_entries(array)[i].hash) == frag) { index = i; break; }
-				}
-			}
-		}
-	}
+    u32 index = 0;
+    if (nm_is_virtual_pos(ctx->pos)) {
+        index = nm_unpack_pos(ctx->pos);
+        u32 frag = nm_unpack_frag(ctx->pos);
+        if (frag) {
+            rcu_guard();
+            struct nm_child_array *array = rcu_dereference(dir_node->children);
+            if (array && (index >= (u32)array->count || nm_child_frag(nm_entries(array)[index].hash) != frag)) {
+                for (u32 i = 0; i < (u32)array->count; i++) {
+                    if (nm_child_frag(nm_entries(array)[i].hash) == frag) {  index = i; break; }
+                }
+            }
+        }
+    }
 
-	for (u32 id = index; ; id++) {
-		char name_buf[NAME_MAX + 1];
-		int name_len = 0;
-		unsigned long v_ino = 0;
-		unsigned char d_type = 0;
-		bool do_emit = false, has_more = false;
-		u32 cur_frag = 0, next_frag = 0;
+    char name_buf[NAME_MAX + 1];
+    for (u32 id = index; ; id++) {
+        int name_len = 0;
+        unsigned long v_ino = 0;
+        unsigned char d_type = DT_UNKNOWN;
+        bool do_emit = false, has_more = false;
+        u32 cur_frag = 0, next_frag = 0;
 
-		rcu_read_lock();
-		struct nm_child_array *array = rcu_dereference(dir_node->children);
-		if (array && id < (u32)array->count) {
-			struct nm_node *node = nm_entries(array)[id].node;
-			struct nm_rule *rule = nm_select_rule(node, fsuid);
-			cur_frag = nm_child_frag(nm_entries(array)[id].hash);
-			has_more = true;
-			if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule))) {
-				name_len = node->name_len;
-				if (likely(name_len <= NAME_MAX)) {
-					struct inode *r_inode = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
-					memcpy(name_buf, nm_node_name(node), name_len);
-					v_ino = node->v_ino;
-					d_type = r_inode ? nm_mode_to_dtype(r_inode->i_mode) : DT_DIR;
-					do_emit = true;
-				}
-			}
-			if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
-		}
-		rcu_read_unlock();
-		if (!has_more) break;
+        rcu_read_lock();
+        struct nm_child_array *array = rcu_dereference(dir_node->children);
+        if (array && id < (u32)array->count) {
+            struct nm_node *node = nm_entries(array)[id].node;
+            struct nm_rule *rule = nm_select_rule(node, fsuid);
+            cur_frag = (id == index) ? nm_child_frag(nm_entries(array)[id].hash) : next_frag;
+            has_more = true;
+            if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule))) {
+                name_len = node->name_len;
+                if (likely(name_len <= NAME_MAX)) {
+                    memcpy(name_buf, nm_node_name(node), name_len);
+                    v_ino = node->v_ino;
+                    d_type = rule->d_type;
+                    do_emit = true;
+                }
+            }
+            if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
+        }
+        rcu_read_unlock();
+        if (!has_more) break;
 
-		ctx->pos = nm_pack_pos(id, cur_frag);
-		if (do_emit && !dir_emit(ctx, name_buf, name_len, v_ino, d_type)) break;
-		ctx->pos = nm_pack_pos(id + 1, next_frag);
-	}
+        if (do_emit) {
+            ctx->pos = nm_pack_pos(id, cur_frag);
+            if (unlikely(!dir_emit(ctx, name_buf, name_len, v_ino, d_type))) break;
+        }
+        ctx->pos = nm_pack_pos(id + 1, next_frag);
+    }
 }
 
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
@@ -605,8 +605,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         res = nm_call_iterate(real_file, ctx, fop);
         if (res < 0 || ctx->pos != prev_pos) return res;
         ctx->pos = nm_pack_pos(0, 0);
-        if (likely(!uid_blocked)) nm_emit_virtual_children(ctx, dir_node, fsuid, false);
-        return res;
+        goto emit_virtual;
     }
 
     struct nm_proxy_ctx proxy_ctx = {
@@ -2042,6 +2041,7 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
             return err;
         }
         if (S_ISDIR(inode->i_mode)) out->flags |= NM_FLAG_IS_DIR;
+        out->d_type = nm_mode_to_dtype(inode->i_mode);
     }
     return 0;
 }
