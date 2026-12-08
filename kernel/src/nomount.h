@@ -561,11 +561,11 @@ static bool nm_is_kernfs(struct super_block *sb)
     }
 }
 
-static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags, bool weak)
+static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags)
 {
     if (flags & LOOKUP_RCU) return -ECHILD;
     d_drop(dentry);
-    return weak ? -ESTALE : 0;
+    return 0;
 }
 
 /* RCU read lock scope guard */

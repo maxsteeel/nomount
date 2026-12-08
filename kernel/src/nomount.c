@@ -256,7 +256,7 @@ static inline void nm_destroy_hijacked_inode(struct inode *inode)
 /** Dentry revalidation **/
 static __always_inline int nm_revalidate_backing_child(struct inode *parent_inode, struct inode *inode,
                                        const struct qstr *name, struct dentry *dentry,
-                                       struct nm_inode_info *info, unsigned int flags, bool weak)
+                                       struct nm_inode_info *info, unsigned int flags)
 {
     struct nm_inode_info *pinfo = READ_ONCE(parent_inode->i_private);
     struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
@@ -265,7 +265,7 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     unsigned int hash;
     bool valid;
 
-    if (!backing_parent) return nm_drop_dentry(dentry, flags, weak);
+    if (!backing_parent) return nm_drop_dentry(dentry, flags);
     if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
         goto slow_lookup;
 
@@ -290,7 +290,7 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     if (ret > 0) {
         if (pinned != READ_ONCE(info->r_path.dentry)) goto slow_lookup;
         valid = d_is_positive(pinned) && nm_inode_matches_attrs(inode, d_backing_inode(pinned));
-        return valid ? 1 : nm_drop_dentry(dentry, flags, weak);
+        return valid ? 1 : nm_drop_dentry(dentry, flags);
     }
     if (flags & LOOKUP_RCU) return -ECHILD;
     if (ret < 0) return ret;
@@ -302,10 +302,10 @@ slow_lookup:
     if (IS_ERR(backing)) return PTR_ERR(backing);
     valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, d_inode(backing));
     dput(backing);
-    return valid ? 1 : nm_drop_dentry(dentry, flags, weak);
+    return valid ? 1 : nm_drop_dentry(dentry, flags);
 }
 
-static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags, bool weak)
+static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags)
 {
     struct nm_node *parent_node = NULL;
     const struct dentry_operations *orig_dops = NULL;
@@ -347,16 +347,15 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (!has_rule) orig_dops = nm_get_orig_dops(iop);
     rcu_read_unlock();
 
-    if (whiteout && !inode) return weak ? 0 : 1;
-    if (match_rule) return 1;
+    if ((whiteout && !inode) || match_rule) return 1;
     if (!has_rule && inode && nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = READ_ONCE(inode->i_private);
         if (info && info->backing_child)
-            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags, weak);
+            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
     }
 
     if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) || (inode && nm_inode_is_virtual(inode)))
-        return nm_drop_dentry(dentry, flags, weak);
+        return nm_drop_dentry(dentry, flags);
     return nm_call_orig_revalidate(orig_dops, parent_inode, name, dentry, flags);
 }
 
@@ -1291,24 +1290,19 @@ static int nm_encode_fh(struct inode *inode, __u32 *fh, int *max_len, struct ino
 }
 
 /** Dentry revalidation **/
-static int nm_d_weak_revalidate(struct dentry *dentry, unsigned int flags)
-{
-    return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags, true);
+static int nm_d_revalidate_wrapper(struct dentry *dentry, unsigned int flags) {
+    return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
-static int nm_d_revalidate(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags) {
-    return nm_d_revalidate_common(parent_inode, name, dentry, flags, false);
-}
+    #define nm_d_revalidate_fn nm_d_revalidate_common
 #else
-static int nm_d_revalidate(struct dentry *dentry, unsigned int flags) {
-    return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags, false);
-}
+    #define nm_d_revalidate_fn nm_d_revalidate_wrapper
 #endif
 
 static const struct dentry_operations nm_dops = {
-    .d_revalidate = nm_d_revalidate,
-    .d_weak_revalidate = nm_d_weak_revalidate,
+    .d_revalidate = nm_d_revalidate_fn,
+    .d_weak_revalidate = nm_d_revalidate_wrapper,
 };
 
 /** Ops tables **/
@@ -1541,7 +1535,7 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
         if (unlikely((current_orig = smp_load_acquire(&iop->orig_dops)) != orig)) {
             if (!current_orig && cmpxchg(&iop->orig_dops, NULL, NM_DOP_INITIALIZING) == NULL) {
                 iop->fake_dops = *orig;
-                iop->fake_dops.d_revalidate = nm_d_revalidate;
+                iop->fake_dops.d_revalidate = nm_d_revalidate_fn;
                 smp_store_release(&iop->orig_dops, orig);
             } else {
                 while (smp_load_acquire(&iop->orig_dops) == NM_DOP_INITIALIZING) cpu_relax();
@@ -1567,7 +1561,7 @@ static void nm_clear_dops_sb(struct super_block *sb)
             const struct dentry_operations *dop, *orig = NULL;
             spin_lock(&dentry->d_lock);
             dop = dentry->d_op;
-            if (dop && dop->d_revalidate == nm_d_revalidate) {
+            if (dop && dop->d_revalidate == nm_d_revalidate_fn) {
                 if (dop != &nm_dops)
                     orig = nm_get_orig_dops(container_of(dop, struct nm_dir_ops, fake_dops));
                 if (orig) {
