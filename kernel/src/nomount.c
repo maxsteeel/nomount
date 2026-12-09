@@ -452,7 +452,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
 
 negative_dentry:
     nm_hijack_dentry_ops(dir, dentry, true);
-    d_add(dentry, NULL);
+    d_drop(dentry);
     res = NULL;
 out:
     nm_node_put(rule_info->node);
@@ -1200,7 +1200,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
 
 negative_dentry:
     nm_hijack_dentry_ops(dir, dentry, true);
-    d_add(dentry, NULL);
+    d_drop(dentry);
     return NULL;
 }
 
