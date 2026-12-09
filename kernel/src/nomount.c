@@ -141,7 +141,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_mapping = r_inode->i_mapping;
         inode->i_generation = r_inode->i_generation;
     }
-    inode->i_flags |= S_PRIVATE | S_NOATIME | S_NOCMTIME | S_NOSEC;
+
+    inode->i_flags |= S_NOATIME | S_NOCMTIME;
+    if (!r_inode) inode->i_flags |= S_PRIVATE;
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
 }
 
