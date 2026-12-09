@@ -118,32 +118,39 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
 {
     struct inode *r_inode = info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
 
-    inode->i_ino = v_ino;
-    inode->i_private = info;
-    inode->i_mode   = r_inode ? nm_visible_mode(r_inode->i_mode) : (S_IFDIR | 0755);
-    inode->i_size   = r_inode ? i_size_read(r_inode) : 4096;
-    inode->i_blocks = r_inode ? r_inode->i_blocks  : 8;
-    inode->i_uid    = r_inode ? r_inode->i_uid     : GLOBAL_ROOT_UID;
-    inode->i_gid    = r_inode ? r_inode->i_gid     : GLOBAL_ROOT_GID;
-    inode->i_op     = (r_inode && !S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
-
-    if (r_inode && !S_ISDIR(r_inode->i_mode))
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-        inode->i_fop = (r_inode->i_fop && r_inode->i_fop->mmap_prepare) ? &nm_file_fops_mmap_prepare : &nm_file_fops;
-#else
-        inode->i_fop = &nm_file_fops;
-#endif
-    else
-        inode->i_fop = &nm_dir_fops;
-
     if (r_inode) {
+        inode->i_mode = nm_visible_mode(r_inode->i_mode);
+        inode->i_size = i_size_read(r_inode);
+        inode->i_blocks = r_inode->i_blocks;
+        inode->i_uid = r_inode->i_uid;
+        inode->i_gid = r_inode->i_gid;
+        inode->i_rdev = r_inode->i_rdev;
+        set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
         nm_sync_inode_times(inode, r_inode);
         inode->i_mapping = r_inode->i_mapping;
         inode->i_generation = r_inode->i_generation;
+        inode->i_op = (!S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+        inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : ((r_inode->i_fop && r_inode->i_fop->mmap_prepare) ? &nm_file_fops_mmap_prepare : &nm_file_fops);
+#else
+        inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : &nm_file_fops;
+#endif
+        inode->i_flags |= (r_inode->i_flags & (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY));
+    } else {
+        inode->i_mode = (S_IFDIR | 0755);
+        inode->i_size = 4096;
+        inode->i_blocks = 8;
+        inode->i_uid = GLOBAL_ROOT_UID;
+        inode->i_gid = GLOBAL_ROOT_GID;
+        set_nlink(inode, 2);
+        inode->i_op = &nm_dir_iops;
+        inode->i_fop = &nm_dir_fops;
+        inode->i_flags |= S_PRIVATE;
     }
 
+    inode->i_ino = v_ino;
+    inode->i_private = info;
     inode->i_flags |= S_NOATIME | S_NOCMTIME;
-    if (!r_inode) inode->i_flags |= S_PRIVATE;
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
 }
 

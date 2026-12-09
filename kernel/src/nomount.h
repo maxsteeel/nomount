@@ -365,6 +365,9 @@ struct nm_del_hdr {
 # define DCACHE_DONTCACHE 0
 #endif
 
+#ifndef S_VERITY
+# define S_VERITY 0
+#endif
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
