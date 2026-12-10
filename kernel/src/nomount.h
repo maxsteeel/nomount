@@ -70,6 +70,7 @@ struct nm_dir_ops {
     const struct file_operations *orig_fop;
     struct nm_node *node;
     const struct dentry_operations *orig_dops;
+    bool sb_pseudo;
 
     struct inode_operations fake_iop;
     struct file_operations fake_fop;
@@ -95,6 +96,7 @@ struct nm_inode_info {
     struct nm_node *node;
     bool opaque;
     bool backing_child;
+    bool direct_ok;
     struct rcu_head rcu;
 };
 
@@ -500,17 +502,22 @@ static inline bool nm_fscrypt_has_encryption_key(const struct inode *inode)
 #endif
 }
 
-static bool nm_can_read_direct(struct inode *inode, struct file *file, struct inode *r_inode)
+static bool nm_is_direct_fs_supported(struct super_block *sb)
 {
-    if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
-        return false;
-
-    unsigned long m = r_inode->i_sb->s_magic;
+    unsigned long m = sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
 #endif
         || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
+}
+
+static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+{
+    if (!info->direct_ok || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+        return false;
+
+    return true;
 }
 
 static bool nm_is_native_fs_supported(struct super_block *sb)

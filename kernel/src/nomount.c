@@ -170,7 +170,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : &nm_file_fops;
 #endif
         inode->i_flags |= (r_inode->i_flags & (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY));
+        info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);
     } else {
+        info->direct_ok = false;
         inode->i_mode = (S_IFDIR | 0755);
         inode->i_size = 4096;
         inode->i_blocks = 8;
@@ -658,12 +660,13 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     struct nm_rule_info rule_info = {0};
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
-    bool found = false, has_node = false;
+    bool found = false, has_node = false, sb_pseudo = false;
 
     rcu_read_lock();
     orig_iop = rcu_dereference(dir->i_op);
     if (likely((nm_iop = nm_get_nm_iop(orig_iop)))) {
         orig_iop = nm_iop->orig_iop;
+        sb_pseudo = nm_iop->sb_pseudo;
         struct nm_node *dir_node = rcu_dereference(nm_iop->node);
         struct nm_node *node = nm_find_child(dir_node, dentry->d_name.name, dentry->d_name.len);
         has_node = node != NULL;
@@ -679,7 +682,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
 
     if (likely(orig_iop && orig_iop->lookup)) {
         target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;
-        if (likely(!IS_ERR(target)) && has_node && !nm_is_pseudo_fs(dir->i_sb))
+        if (likely(!IS_ERR(target)) && has_node && !sb_pseudo)
             nm_hijack_dentry_ops(dir, target, false);
         return res;
     }
@@ -879,7 +882,7 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    if ((r_inode = info->r_inode) && r_inode->i_nlink && nm_can_read_direct(inode, file, r_inode)) {
+    if ((r_inode = info->r_inode) && r_inode->i_nlink && nm_can_read_direct(inode, file, info, r_inode)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
         return 0;
@@ -1489,6 +1492,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
     ops->orig_fop = fop;
     ops->orig_dops = NULL;
     ops->node = node;
+    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb);
     if (iop) {
         ops->fake_iop = *iop;
         ops->fake_iop.lookup = nm_hijacked_lookup;
