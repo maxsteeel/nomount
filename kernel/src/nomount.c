@@ -858,11 +858,20 @@ static void nm_hijacked_put_super(struct super_block *sb)
 /*** file / inode / superblock operations ***/
 
 /** File operations **/
+static int noinline nm_open_real_file(struct inode *inode, struct file *file, struct nm_inode_info *info)
+{
+    struct file *real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
+    if (IS_ERR(real_file)) return PTR_ERR(real_file);
+
+    if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
+    file->private_data = real_file;
+    return 0;
+}
+
 static int nm_open(struct inode *inode, struct file *file)
 {
     struct nm_inode_info *info = inode->i_private;
     struct inode *r_inode;
-    struct file *real_file;
 
     if (unlikely(!info)) return -ENODEV;
     if (unlikely(!info->r_path.dentry)) {
@@ -876,19 +885,21 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
-    if (IS_ERR(real_file)) return PTR_ERR(real_file);
+    return nm_open_real_file(inode, file, info);
+}
 
-    if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
-    file->private_data = real_file;
+static int noinline nm_release_real_file(struct file *file)
+{
+    fput(file->private_data);
+    file->private_data = NULL;
     return 0;
 }
 
 static int nm_release(struct inode *inode, struct file *file)
 {
-    if (file->private_data) fput(file->private_data);
-    file->private_data = NULL;
-    return 0;
+    if (likely(!file->private_data))
+        return 0;
+    return nm_release_real_file(file);
 }
 
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
@@ -912,11 +923,12 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
         if (unlikely(iocb->ki_flags & IOCB_DIRECT)) return -EINVAL;
         return generic_file_read_iter(iocb, to);
     }
-    if (!real_file->f_op->read_iter) return -EINVAL;
+    ssize_t (*read_iter)(struct kiocb *, struct iov_iter *) = real_file->f_op->read_iter;
+    if (!read_iter) return -EINVAL;
     if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
 
     iocb->ki_filp = real_file;
-    ret = real_file->f_op->read_iter(iocb, to);
+    ret = read_iter(iocb, to);
     iocb->ki_filp = file;
 
     return ret;
@@ -927,11 +939,12 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
     struct file *file = iocb->ki_filp;
     struct file *real_file = file->private_data;
     ssize_t ret;
-    if (!real_file || !real_file->f_op->write_iter) return -EINVAL;
+    ssize_t (*write_iter)(struct kiocb *, struct iov_iter *) = real_file ? real_file->f_op->write_iter : NULL;
+    if (!write_iter) return -EINVAL;
     if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
 
     iocb->ki_filp = real_file;
-    ret = real_file->f_op->write_iter(iocb, from);
+    ret = write_iter(iocb, from);
     iocb->ki_filp = file;
     if (ret > 0) nm_sync_inode_size(file_inode(file), file_inode(real_file));
 
