@@ -363,7 +363,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         return nm_drop_dentry(dentry, flags);
     }
 
-    if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))))
+    if (has_rule)
         return nm_drop_dentry(dentry, flags);
     return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
 }
@@ -2164,6 +2164,28 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
 
 /*** Rule Operations ***/
 
+static void nm_invalidate_cached_child(const char *path, u16 len)
+{
+    char *buf;
+    const char *slash = NULL;
+    struct path parent;
+
+    for (u16 i = 0; i < len; i++)
+        if (path[i] == '/') slash = path + i;
+    if (!slash || slash == path) return;
+
+    buf = kmemdup_nul(path, (size_t)(slash - path), GFP_KERNEL);
+    if (!buf) return;
+    if (kern_path(buf, LOOKUP_FOLLOW, &parent)) {
+        kfree(buf);
+        return;
+    }
+    kfree(buf);
+
+    nm_drop_child_dentry(parent.dentry, slash + 1, len - (u16)(slash - path) - 1);
+    path_put(&parent);
+}
+
 static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len, u16 r_len, u32 flags,
                               unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
 {
@@ -2258,6 +2280,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         nm_publish_rules_locked(node, array, old);
     }
 
+    nm_invalidate_cached_child(node->path, node->path_len);
     return 0;
 
 out_node: if (fresh) kfree(node);
