@@ -317,7 +317,6 @@ slow_lookup:
 static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags)
 {
     struct nm_node *parent_node = NULL;
-    const struct dentry_operations *orig_dops = NULL;
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
@@ -340,7 +339,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
-        node = nm_find_child(parent_node, name->name, name->len);
+        node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_find_child(parent_node, name->name, name->len) : NULL;
     if (node && !(uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
         has_rule = true;
         if (rule->flags & NM_FLAG_WHITEOUT)
@@ -352,20 +351,21 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                 match_rule = nm_binding_matches_rule(inode, rule);
         }
     }
-
-    if (!has_rule) orig_dops = nm_get_orig_dops(iop);
     rcu_read_unlock();
 
     if ((whiteout && !inode) || match_rule) return 1;
-    if (!has_rule && inode && nm_inode_is_virtual(inode)) {
-        struct nm_inode_info *info = READ_ONCE(inode->i_private);
-        if (info && info->backing_child)
-            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
+    if (inode && nm_inode_is_virtual(inode)) {
+        if (!has_rule) {
+            struct nm_inode_info *info = READ_ONCE(inode->i_private);
+            if (info && info->backing_child)
+                return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
+        }
+        return nm_drop_dentry(dentry, flags);
     }
 
-    if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) || (inode && nm_inode_is_virtual(inode)))
+    if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))))
         return nm_drop_dentry(dentry, flags);
-    return nm_call_orig_revalidate(orig_dops, parent_inode, name, dentry, flags);
+    return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
 }
 
 
