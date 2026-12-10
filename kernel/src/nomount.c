@@ -199,21 +199,18 @@ static bool nm_inode_matches_binding(struct inode *inode, const struct path *pat
 static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
-    struct dentry *d;
+    struct dentry *d, *rd;
     struct inode *r_inode;
 
-    if (!info || info->backing_child || inode->i_op != &nm_file_iops || info->opaque)
+    if (unlikely(!info || info->backing_child || inode->i_op != &nm_file_iops || info->opaque))
         return false;
-    d = READ_ONCE(info->r_path.dentry);
-    if (!d || nm_backing_gone(d))
+    if (unlikely(!(d = READ_ONCE(info->r_path.dentry)) || !(r_inode = READ_ONCE(d->d_inode)) || !r_inode->i_nlink))
         return false;
-    if (d != rule->r_path.dentry) {
-        struct dentry *rd = rule->r_path.dentry;
-        if (d->d_parent != rd->d_parent || d->d_name.len != rd->d_name.len ||
-            memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len))
-            return false;
-    }
-    r_inode = d_backing_inode(d);
+    if (likely(d == READ_ONCE(rule->r_path.dentry)))
+        return true;
+    if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
+              d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
+        return false;
     return nm_inode_matches_attrs(inode, r_inode);
 }
 
