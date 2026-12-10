@@ -90,6 +90,7 @@ struct nm_sop {
 
 struct nm_inode_info {
     struct path r_path;
+    struct inode *r_inode;
     struct nm_node *node;
     bool opaque;
     bool backing_child;

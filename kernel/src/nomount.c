@@ -148,6 +148,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_flags |= S_PRIVATE;
     }
 
+    info->r_inode = r_inode;
     inode->i_ino = v_ino;
     inode->i_private = info;
     inode->i_flags |= S_NOATIME | S_NOCMTIME;
@@ -204,7 +205,7 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
 
     if (unlikely(!info || info->backing_child || inode->i_op != &nm_file_iops || info->opaque))
         return false;
-    if (unlikely(!(d = READ_ONCE(info->r_path.dentry)) || !(r_inode = READ_ONCE(d->d_inode)) || !r_inode->i_nlink))
+    if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
     if (likely(d == READ_ONCE(rule->r_path.dentry)))
         return true;
@@ -836,8 +837,7 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    r_inode = d_backing_inode(info->r_path.dentry);
-    if (r_inode && r_inode->i_nlink && nm_can_read_direct(inode, file, r_inode)) {
+    if ((r_inode = info->r_inode) && r_inode->i_nlink && nm_can_read_direct(inode, file, r_inode)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
         return 0;
