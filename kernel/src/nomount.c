@@ -84,13 +84,13 @@ static struct nm_node *nm_find_child(struct nm_node *parent, const char *name, s
     if (!parent || !(children = rcu_dereference_check(parent->children, lockdep_is_held(&nm_mutex))))
         return NULL;
     entries = nm_entries(children);
-    hash = nm_name_hash(name, len);
     if (!children->bucket_slots) {
         for (i = 0; i < children->count; i++)
-            if (entries[i].hash == hash && nm_child_matches(entries[i].node, name, len))
+            if (nm_child_matches(entries[i].node, name, len))
                 return entries[i].node;
         return NULL;
     }
+    hash = nm_name_hash(name, len);
     bucket = nm_child_bucket(children, hash);
     for (i = children->starts[bucket]; i < children->starts[bucket + 1]; i++)
         if (entries[i].hash == hash && nm_child_matches(entries[i].node, name, len))
