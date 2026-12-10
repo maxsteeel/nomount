@@ -707,7 +707,6 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
             opaque = true;
     }
     res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque);
-    nm_node_put(dir_node);
     return res;
 }
 
