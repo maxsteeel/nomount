@@ -1038,39 +1038,39 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
 static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32 request_mask, unsigned int query_flags)
 #endif
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(NM_HAS_GETATTR_REQUEST_MASK)
+#ifdef NM_HAS_GETATTR_REQUEST_MASK
     struct dentry *dentry = path->dentry;
 #endif
-    struct inode *v_inode = d_backing_inode(dentry);
+    struct inode *r_inode, *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
     int res = 0;
 
     if (unlikely(!info)) return -EIO;
-    if (unlikely(!info->r_path.dentry))
+    if (unlikely(!(r_inode = info->r_inode) || !r_inode->i_nlink || !r_inode->i_op || !r_inode->i_op->getattr)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
 #else
         generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
-    else
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
-        res = vfs_getattr_nosec(&info->r_path, stat);
+    } else {
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+        res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
 #else
-        res = vfs_getattr_nosec(&info->r_path, stat, request_mask, query_flags);
+        res = r_inode->i_op->getattr(IDMAP_PATH(info->r_path) &info->r_path, stat, request_mask, query_flags);
 #endif
-
-    if (likely(res == 0)) {
-        stat->ino = v_inode->i_ino;
-        stat->dev = v_inode->i_sb->s_dev;
-        stat->mode = nm_visible_mode(stat->mode);
+        if (likely(res == 0)) {
+            stat->ino = v_inode->i_ino;
+            stat->dev = v_inode->i_sb->s_dev;
+            stat->mode = nm_visible_mode(stat->mode);
+        }
     }
-    
+
     return res;
 }
 
