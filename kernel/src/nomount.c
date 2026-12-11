@@ -296,7 +296,7 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     }
     if (ret > 0) {
         if (pinned != READ_ONCE(info->r_path.dentry)) goto slow_lookup;
-        valid = d_is_positive(pinned) && nm_inode_matches_attrs(inode, d_backing_inode(pinned));
+        valid = d_is_positive(pinned) && nm_inode_matches_attrs(inode, info->r_inode);
         return valid ? 1 : nm_drop_dentry(dentry, flags);
     }
     if (flags & LOOKUP_RCU) return -ECHILD;
@@ -926,7 +926,7 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
     }
 
     case FS_IOC_GETFLAGS: {
-        struct inode *r_inode = info && info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
+        struct inode *r_inode = info ? info->r_inode : NULL;
         unsigned int flags = 0;
         if (r_inode) {
             if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
@@ -945,7 +945,7 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
 
 #ifdef CONFIG_COMPAT
     case FS_IOC32_GETFLAGS: {
-        struct inode *r_inode = info && info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
+        struct inode *r_inode = info ? info->r_inode : NULL;
         unsigned int flags = 0;
         if (r_inode) {
             if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
@@ -1033,10 +1033,7 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     struct inode *r_inode;
 
     if (unlikely(!info)) return -EIO;
-    if (!info->r_path.dentry) return 0;
-
-    r_inode = d_backing_inode(info->r_path.dentry);
-    if (!r_inode->i_op->listxattr) return 0;
+    if (!(r_inode = info->r_inode) || !r_inode->i_op->listxattr) return 0;
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
@@ -1086,7 +1083,7 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     if (unlikely(!info)) return -EIO;
     if (!info->r_path.dentry) return 0;
 
-    r_inode = d_backing_inode(info->r_path.dentry);
+    r_inode = info->r_inode;
     inode_lock(r_inode);
     err = notify_change(IDMAP_CALL info->r_path.dentry, attr, NULL);
     inode_unlock(r_inode);
@@ -1105,14 +1102,12 @@ static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struc
 {
     struct nm_inode_info *info = inode->i_private;
     struct inode *real_inode;
-    struct dentry *target_dentry;
     if (unlikely(!info || !info->r_path.dentry)) return ERR_PTR(-ECHILD);
 
-    real_inode = d_backing_inode(info->r_path.dentry);
-    target_dentry = dentry ? info->r_path.dentry : NULL;
-    if (real_inode && real_inode->i_op->get_link) {
-        return real_inode->i_op->get_link(target_dentry, real_inode, done);
-    }
+    real_inode = info->r_inode;
+    if (unlikely(!real_inode || !real_inode->i_nlink)) return ERR_PTR(-EINVAL);
+    if (real_inode->i_op->get_link)
+        return real_inode->i_op->get_link(dentry ? info->r_path.dentry : NULL, real_inode, done);
 
     return ERR_PTR(-EINVAL);
 }
@@ -1150,8 +1145,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
 
     if (!info->r_path.dentry)
         goto negative_dentry;
-    r_dir = d_backing_inode(info->r_path.dentry);
-    if (!r_dir->i_op || !r_dir->i_op->lookup) return ERR_PTR(-EOPNOTSUPP);
+    if (!(r_dir = info->r_inode) || !r_dir->i_op || !r_dir->i_op->lookup) return ERR_PTR(-EOPNOTSUPP);
     {
         struct dentry *backing;
 
@@ -1195,7 +1189,7 @@ static int nm_xattr_get(const struct xattr_handler *handler, struct dentry *dent
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
-        return __vfs_getxattr(info->r_path.dentry, d_inode(info->r_path.dentry), xattr_full_name(handler, name), buffer, size FLAGS_VAL);
+        return __vfs_getxattr(info->r_path.dentry, info->r_inode, xattr_full_name(handler, name), buffer, size FLAGS_VAL);
     }
 
     return proxy->orig->get(proxy->orig, dentry, inode, name, buffer, size FLAGS_VAL);
@@ -1209,7 +1203,7 @@ static int nm_xattr__get(const struct xattr_handler *handler, struct dentry *den
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
-        return __vfs_getxattr(info->r_path.dentry, d_inode(info->r_path.dentry), xattr_full_name(handler, name), buffer, size);
+        return __vfs_getxattr(info->r_path.dentry, info->r_inode, xattr_full_name(handler, name), buffer, size);
     }
 
     if (proxy->orig->__get)
@@ -1227,7 +1221,7 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
         const char *full_name;
 
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
-        if (sb_rdonly(d_backing_inode(info->r_path.dentry)->i_sb)) return -EROFS;
+        if (sb_rdonly(info->r_inode->i_sb)) return -EROFS;
         full_name = xattr_full_name(handler, name);
         if (buffer)
             return vfs_setxattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name, buffer, size, flags);
