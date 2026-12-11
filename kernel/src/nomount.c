@@ -468,7 +468,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
-    if (rule_info->r_path.dentry) {
+    if (rule_info->r_path.dentry && !rule_info->backing_child) {
         int err = nm_rebind_path(rule_info);
         if (err) goto negative_dentry;
     }
@@ -1176,21 +1176,27 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     struct nm_inode_info *info = dir->i_private;
     struct nm_rule_info rule_info = {0};
     struct inode *r_dir;
+    struct nm_node *node;
     uid_t fsuid;
-    bool uid_blocked, found = false;
+    bool uid_blocked = false, found = false, have_uid = false;
 
     if (unlikely(!info))
         goto negative_dentry;
 
     rcu_read_lock();
-    uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
-    struct nm_node *node = nm_find_child(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
-    if (node && !uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+    node = nm_find_child(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
+    if (node) {
+        uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
+        have_uid = true;
+        if (!uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+    }
     rcu_read_unlock();
     if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
 
-    if (info->opaque && !uid_blocked)
-        goto negative_dentry;
+    if (info->opaque) {
+        if (!have_uid) uid_blocked = nm_is_uid_blocked(current_fsuid().val);
+        if (!uid_blocked) goto negative_dentry;
+    }
 
     if (!info->r_path.dentry)
         goto negative_dentry;
@@ -1209,14 +1215,11 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
             return ERR_PTR(-ELOOP);
         }
         rule_info = (struct nm_rule_info){
-            .r_path = { .mnt = info->r_path.mnt },
+            .r_path = { .mnt = mntget(info->r_path.mnt), .dentry = backing },
             .v_ino = d_inode(backing)->i_ino,
             .key = (unsigned long)backing,
             .backing_child = true,
         };
-        rule_info.r_path.dentry = backing;
-        path_get(&rule_info.r_path);
-        dput(backing);
         return nm_materialize_rule(dir, dentry, &rule_info, flags);
     }
 
