@@ -91,6 +91,7 @@ struct nm_sop {
 
 struct nm_inode_info {
     struct path r_path;
+    struct inode *r_inode;
     struct nm_node *node;
     bool opaque;
     bool backing_child;
@@ -366,6 +367,9 @@ struct nm_del_hdr {
 # define DCACHE_DONTCACHE 0
 #endif
 
+#ifndef S_VERITY
+# define S_VERITY 0
+#endif
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
