@@ -15,6 +15,7 @@
 #include <linux/key-type.h>
 #include <linux/highmem.h>
 #include <linux/jump_label.h>
+#include <linux/random.h>
 #include <linux/version.h>
 #include <linux/compat.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -55,6 +56,7 @@ static struct nm_uid_array __rcu *nm_uids = NULL;
 static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
 static DEFINE_MUTEX(nm_mutex);
 static LIST_HEAD(nm_sb_list);
+static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
@@ -416,7 +418,7 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
 }
 
 static inline u32 nm_name_hash(const char *name, size_t len) {
-    return full_name_hash((const void *)(unsigned long)NM_MAGIC_SIG, name, len);
+    return full_name_hash((const void *)(unsigned long)nm_name_salt, name, len);
 }
 
 static inline struct dentry *nm_hash_and_lookup(struct dentry *dir, struct qstr *n) {
