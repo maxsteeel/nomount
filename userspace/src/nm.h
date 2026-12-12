@@ -98,6 +98,7 @@ struct nm_args {
     int is_json;
     int is_whiteout;
     int is_opaque;
+    int mod_all;
     unsigned int target_uid;
     unsigned int target_uid_end;
     unsigned int deny_start;
@@ -312,6 +313,7 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
             if (!strncmp(a, "--targets=", 10)) parsed_args->mod_targets = a + 10;
             else if (!strncmp(a, "--only=", 7)) parsed_args->mod_only = a + 7;
             else if (strcmp(a, "--json") == 0) parsed_args->is_json = 1;
+            else if (strcmp(a, "--all") == 0) parsed_args->mod_all = 1;
             else if (!parsed_args->mod_path) parsed_args->mod_path = a;
         }
     }
@@ -792,23 +794,132 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
 
 /* --- module load / unload --- */
 
-static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *args, int is_load) {
-    struct nm_walk ctx = { .payload = &ws->payload };
+static void nm_kmsg(const char *prio, const char *msg, const char *arg)
+{
+    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    write_strn(fd, prio, strlen(prio));
+    write_strn(fd, "nomount: ", 9);
+    write_strn(fd, msg, strlen(msg));
+    if (arg) write_strn(fd, arg, strlen(arg));
+    write_strn(fd, "\n", 1);
+    close(fd);
+}
+
+static int nm_module_skip_reason(const char *mod_path, const char *mod_name)
+{
+    char path[PATH_MAX];
+
+    if (!strcmp(mod_name, "nomount")) return 1;
+    if (nm_path_join(path, sizeof(path), mod_path, "disable") == 0 && access(path, F_OK) == 0) return 2;
+    if (nm_path_join(path, sizeof(path), mod_path, "remove") == 0 && access(path, F_OK) == 0) return 3;
+    if (nm_path_join(path, sizeof(path), mod_path, "skip_mount") == 0 && access(path, F_OK) == 0) return 4;
+    return 0;
+}
+
+static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, const char *targets, int is_load)
+{
+    struct nm_walk ctx = { .payload = payload };
     int rc = 0;
-    if (!args->mod_path) rc = -EINVAL;
-    else if (!realpath(args->mod_path, ctx.path)) rc = -errno;
+
+    if (!realpath(mod_path, ctx.path)) rc = -errno;
     else if ((rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
-        ctx.payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
-        ctx.payload->arg1 = ctx.payload->data_size = 0;
-        rc = nm_walk_partitions(&ctx, args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS);
-        if (!rc) rc = nm_flush_rules(ctx.payload);
+        payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
+        payload->arg1 = payload->data_size = 0;
+        rc = nm_walk_partitions(&ctx, targets);
+        if (!rc) rc = nm_flush_rules(payload);
         if (!rc) rc = ctx.error;
     } else if (!rc) rc = -ENOTDIR;
+    return rc;
+}
+
+static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *args, int is_load) {
+    const char *targets = args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS;
+    int rc = 0;
+
+    if (args->mod_all) {
+        static const char *modules_dir = "/data/adb/modules";
+        DIR *d = opendir(modules_dir);
+        char (*names)[256] = NULL;
+        int n = 0, cap = 0;
+        int status = 0;
+        if (!d) return nm_error(is_load ? "module load --all" : "module unload --all", -errno);
+
+        for (;;) {
+            errno = 0;
+            struct dirent *e = readdir(d);
+            if (!e) { if (errno) status |= nm_error("module load --all", -errno); break; }
+            if (e->d_name[0] == '.') continue;
+            if (n >= cap) {
+                int ncap = cap ? cap * 2 : 16;
+                char (*tmp)[256] = realloc(names, (size_t)ncap * sizeof(*tmp));
+                if (!tmp) { status = 1; break; }
+                names = tmp;
+                cap = ncap;
+            }
+            memcpy(names[n], e->d_name, sizeof(names[n]));
+            names[n][sizeof(names[n]) - 1] = '\0';
+            n++;
+        }
+        closedir(d);
+
+        for (int i = 1; i < n; i++) {
+            char tmp[256];
+            int j = i;
+            memcpy(tmp, names[i], sizeof(tmp));
+            while (j > 0 && strcmp(names[j - 1], tmp) > 0) {
+                memcpy(names[j], names[j - 1], sizeof(names[j]));
+                j--;
+            }
+            memcpy(names[j], tmp, sizeof(tmp));
+        }
+
+        nm_kmsg("<6>", is_load ? "Injection started" : "Module unload started", NULL);
+        for (int i = 0; i < n; i++) {
+            char mod_path[PATH_MAX];
+            const char *mod_name = names[i];
+            if (args->mod_only && !nm_mod_in_list(mod_name, args->mod_only)) continue;
+            if (nm_path_join(mod_path, sizeof(mod_path), modules_dir, mod_name)) {
+                status = 1;
+                continue;
+            }
+            {
+                int dir = nm_dir_exists(mod_path);
+                if (dir < 0) { status |= nm_error(mod_path, dir); continue; }
+                if (!dir) continue;
+            }
+            {
+                int skip = nm_module_skip_reason(mod_path, mod_name);
+                if (skip) {
+                    nm_kmsg("<6>", "SKIPPED module ", mod_name);
+                    continue;
+                }
+            }
+
+            nm_kmsg("<6>", is_load ? "loading module " : "unloading module ", mod_name);
+            rc = nm_load_one_module(&ws->payload, mod_path, targets, is_load);
+            if (rc) {
+                nm_error(mod_path, rc);
+                nm_kmsg("<3>", is_load ? "failed loading module " : "failed unloading module ", mod_name);
+                status = 1;
+            }
+        }
+        free(names);
+        nm_kmsg(status ? "<3>" : "<6>", status ? (is_load ? "Injection completed with errors." : "Module unload completed with errors.")
+                                                   : (is_load ? "Injection completed" : "Module unload completed"), NULL);
+        return status;
+    }
+
+    if (!args->mod_path) rc = -EINVAL;
+    else rc = nm_load_one_module(&ws->payload, args->mod_path, targets, is_load);
+
     if (rc) nm_error(is_load ? "module load" : "module unload", rc);
-    const char *status = is_load ? "nm_load_status=" : "nm_unload_status=";
-    write_strn(STDERR_FILENO, status, strlen(status));
-    write_strn(STDERR_FILENO, rc ? "1\n" : "0\n", 2);
+    {
+        const char *status = is_load ? "nm_load_status=" : "nm_unload_status=";
+        write_strn(STDERR_FILENO, status, strlen(status));
+        write_strn(STDERR_FILENO, rc ? "1\n" : "0\n", 2);
+    }
     return rc != 0;
 }
 
