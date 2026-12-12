@@ -509,6 +509,17 @@ static int nm_flush_rules(struct nm_payload *p) {
     return error;
 }
 
+static inline int nm_append_abs_path(char *dst, char *end, const char *path)
+{
+    size_t len;
+
+    if (!path || path[0] != '/') return -EINVAL;
+    len = strlen(path);
+    if ((size_t)(end - dst) < len) return 0;
+    memcpy(dst, path, len);
+    return (int)len;
+}
+
 static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsigned flags,
                          const char *cwd, const char *vpath, const char *rpath) {
     int error = 0;
@@ -517,12 +528,16 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
         char *start = p->buffer + p->data_size, *end = p->buffer + sizeof(p->buffer);
         if (end - start < header) goto full;
         char *v = start + header;
-        int vlen = resolve_path(v, end, cwd, vpath, 1), rlen = 0;
+        int vlen = cwd ? resolve_path(v, end, cwd, vpath, 1) : nm_append_abs_path(v, end, vpath);
+        int rlen = 0;
         if (vlen < 0) return nm_invalid_path(vpath, vlen);
         if (!vlen) goto full;
-        if (rpath && (rlen = resolve_path(v + vlen, end, cwd, rpath, 0)) <= 0) {
-            if (rlen < 0) return nm_invalid_path(rpath, rlen);
-            goto full;
+        if (rpath) {
+            rlen = cwd ? resolve_path(v + vlen, end, cwd, rpath, 0) : nm_append_abs_path(v + vlen, end, rpath);
+            if (rlen <= 0) {
+                if (rlen < 0) return nm_invalid_path(rpath, rlen);
+                goto full;
+            }
         }
         if (p->cmd == NM_CMD_ADD_RULE) {
             struct nm_rule_hdr *h = (void *)start;
