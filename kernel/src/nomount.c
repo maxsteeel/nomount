@@ -407,8 +407,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 static int nm_cached_inode_set(struct inode *inode, void *data) { return 0; }
 static int nm_cached_inode_test(struct inode *inode, void *data)
 {
-    struct nm_inode_info *info = data;
-    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(inode, &info->r_path, info->node, info->opaque);
+    struct nm_rule_info *rule = data;
+    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(inode, &rule->r_path, rule->node, rule->flags & NM_FLAG_OPAQUE);
 }
 
 /** Path rebinding **/
@@ -462,7 +462,7 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
 /** Rule materialization **/
 static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dentry, struct nm_rule_info *rule_info, unsigned int flags)
 {
-    struct nm_inode_info probe, *info = NULL;
+    struct nm_inode_info *info = NULL;
     struct inode *inode;
     struct dentry *res = ERR_PTR(rule_info->backing_child ? -ENOMEM : -ENODATA);
 
@@ -473,17 +473,16 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         if (err) goto negative_dentry;
     }
 
-    probe = (struct nm_inode_info){
-        .r_path = rule_info->r_path, .node = rule_info->node,
-        .opaque = rule_info->node && (rule_info->flags & NM_FLAG_IS_DIR) && (rule_info->flags & NM_FLAG_OPAQUE),
-        .backing_child = rule_info->backing_child,
-    };
-    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, &probe);
+    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
     if (nm_inode_is_new(inode)) {
         if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
-        *info = probe;
+        *info = (struct nm_inode_info){
+            .r_path = rule_info->r_path, .node = rule_info->node,
+            .opaque = rule_info->flags & NM_FLAG_OPAQUE,
+            .backing_child = rule_info->backing_child,
+        };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
         unlock_new_inode(inode);
     }
