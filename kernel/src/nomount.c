@@ -2666,7 +2666,7 @@ static int nm_process_payload(unsigned long user_addr)
 static int nm_key_preparse(struct key_preparsed_payload *prep)
 {
     unsigned long user_addr = 0;
-    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (!capable(CAP_SYS_ADMIN)) return -ENODEV;
     if (prep->datalen == 8) user_addr = *(u64 *)prep->data;
     else if (prep->datalen == 4) user_addr = *(u32 *)prep->data;
     else return -EINVAL;
