@@ -225,12 +225,10 @@ static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
 static bool nm_inode_matches_binding(struct inode *inode, const struct path *path, const void *node, bool opaque)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
-    struct inode *r_inode;
 
     if (!info || info->node != node || !path_equal(&info->r_path, path) || (node && info->opaque != opaque))
         return false;
-    r_inode = path->dentry ? d_backing_inode(path->dentry) : NULL;
-    return nm_inode_matches_attrs(inode, r_inode);
+    return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
 static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
@@ -389,11 +387,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if ((whiteout && !inode) || match_rule) return 1;
     if (inode && nm_inode_is_virtual(inode)) {
-        if (!has_rule) {
-            struct nm_inode_info *info = READ_ONCE(inode->i_private);
-            if (info && info->backing_child)
-                return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
-        }
+        if (!has_rule && bound && bound->backing_child)
+            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
         return nm_drop_dentry(dentry, flags);
     }
 
