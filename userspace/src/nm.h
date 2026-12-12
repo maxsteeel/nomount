@@ -485,6 +485,14 @@ static noinline int nm_path_join(char *dst, size_t dst_size, const char *a, cons
     return 0;
 }
 
+static inline int nm_append_name(char *dst, size_t dst_size, const char *name) {
+    size_t len = strlen(name);
+    if (len + 2 > dst_size) return -ENAMETOOLONG;
+    dst[0] = '/';
+    memcpy(dst + 1, name, len + 1);
+    return 0;
+}
+
 static int nm_error(const char *what, int error) {
     char buffer[PATH_MAX];
     struct nm_output out = { buffer, 0, STDERR_FILENO };
@@ -765,7 +773,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         if (!e) { if (errno) rc = -errno; break; }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (e->d_type == DT_REG && ctx->catalog) continue;
-        rc = nm_path_join(ctx->path + len, sizeof(ctx->path) - len, "", e->d_name);
+        rc = nm_append_name(ctx->path + len, sizeof(ctx->path) - len, e->d_name);
         if (rc) break;
         rc = nm_walk_module(ctx, dirfd(d), e->d_name, e->d_type, &here);
         if (rc == -ELOOP) {
