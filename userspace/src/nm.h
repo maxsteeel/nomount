@@ -591,9 +591,7 @@ static DIR *nm_open_dir(int parent, const char *name) {
     return d;
 }
 
-static int nm_dir_has_content(int parent, const char *name) {
-    DIR *d = nm_open_dir(parent, name);
-    if (!d) return -errno;
+static int nm_dir_has_content(DIR *d) {
     int result = 0;
     for (;;) {
         errno = 0;
@@ -607,9 +605,14 @@ static int nm_dir_has_content(int parent, const char *name) {
             if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) { result = -errno; break; }
             type = st.st_mode >> 12;
         }
-        if (type == DT_DIR && (result = nm_dir_has_content(dirfd(d), e->d_name))) break;
+        if (type == DT_DIR) {
+            DIR *sub = nm_open_dir(dirfd(d), e->d_name);
+            if (!sub) { result = -errno; break; }
+            result = nm_dir_has_content(sub);
+            closedir(sub);
+            if (result) break;
+        }
     }
-    closedir(d);
     return result;
 }
 
@@ -706,7 +709,8 @@ static int nm_marker(int fd, const char *name) {
     return !S_ISDIR(st.st_mode);
 }
 
-static int nm_directory_rule(int fd, int check_contents) {
+static int nm_directory_rule(DIR *d, int check_contents) {
+    int fd = dirfd(d);
     int rc = nm_marker(fd, ".remove");
     if (rc < 0) return rc;
     if (rc) return NM_FLAG_WHITEOUT;
@@ -718,7 +722,8 @@ static int nm_directory_rule(int fd, int check_contents) {
     }
     if (!opaque) return 0;
     if (!check_contents) return NM_FLAG_OPAQUE;
-    int entries = nm_dir_has_content(fd, ".");
+    int entries = nm_dir_has_content(d);
+    rewinddir(d);
     if (entries < 0) return entries;
     return entries ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
@@ -749,7 +754,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     for (const struct nm_ancestor *a = parent; a; a = a->parent)
         if (a->dev == here.dev && a->ino == here.ino) { rc = -ELOOP; goto done; }
     unsigned cmd = ctx->payload ? ctx->payload->cmd : NM_CMD_UNSPEC;
-    int flags = nm_directory_rule(dirfd(d), cmd != NM_CMD_DEL_RULE);
+    int flags = nm_directory_rule(d, cmd != NM_CMD_DEL_RULE);
     if (flags < 0) { rc = flags; goto done; }
     if (flags) nm_emit(ctx, flags);
     if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
