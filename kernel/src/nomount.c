@@ -2092,20 +2092,33 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
 /** Virtual topology generation **/
 static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid)
 {
-    struct nm_node *child = target, *parent;
+    struct nm_node *anc, *child = target, *parent;
     struct hlist_node *h_tmp;
-    int len = target->path_len, err = 0;
+    int len = target->path_len, err = 0, vbase_len = 0;
+    int slash = 0, p_len = 0;
     HLIST_HEAD(pending);
 
-    while (len > 1) {
-        int slash = len - 1;
+    for (int plen = len; plen > 1;) {
+        slash = plen - 1;
         while (slash > 0 && target->path[slash] != '/') slash--;
-        int parent_len = slash ? slash : 1;
+        p_len = slash ? slash : 1;
+        if ((anc = nm_find_node(target->path, p_len, nm_name_hash(target->path, p_len)))) {
+            if (rcu_dereference_protected(anc->rules, lockdep_is_held(&nm_mutex)) == &nm_virtual_parent_rules)
+                vbase_len = p_len;
+            break;
+        }
+        plen = p_len;
+    }
+
+    while (len > 1) {
+        slash = len - 1;
+        while (slash > 0 && target->path[slash] != '/') slash--;
+        p_len = slash ? slash : 1;
         const char *name = target->path + slash + 1;
         int name_len = len - slash - 1;
-        u32 hash = nm_name_hash(target->path, parent_len);
+        u32 hash = nm_name_hash(target->path, p_len);
 
-        if ((parent = nm_find_node(target->path, parent_len, hash))) {
+        if ((parent = nm_find_node(target->path, p_len, hash))) {
             struct nm_rule_array *prules = rcu_dereference_protected(parent->rules, lockdep_is_held(&nm_mutex));
             if (!prules) {
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
@@ -2136,11 +2149,14 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             break;
         }
 
-        char saved = target->path[parent_len];
-        target->path[parent_len] = '\0';
         struct path path;
-        int found = kern_path(target->path, LOOKUP_FOLLOW, &path);
-        target->path[parent_len] = saved;
+        int found = -ENOENT;
+        if (!vbase_len) {
+            char saved = target->path[p_len];
+            target->path[p_len] = '\0';
+            found = kern_path(target->path, LOOKUP_FOLLOW, &path);
+            target->path[p_len] = saved;
+        }
         if (!found) {
             struct inode *inode = d_backing_inode(path.dentry);
             struct nm_node *anchor = NULL;
@@ -2159,7 +2175,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 if (anchor && (rcu_access_pointer(anchor->children) || rcu_access_pointer(anchor->rules))) {
                     atomic_inc(&anchor->refs);
                 } else {
-                    anchor = nm_alloc_node(target->path, parent_len, hash);
+                    anchor = nm_alloc_node(target->path, p_len, hash);
                     if (IS_ERR(anchor)) {
                         err = PTR_ERR(anchor);
                         anchor = NULL;
@@ -2187,7 +2203,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             break;
         }
 
-        parent = nm_alloc_node(target->path, parent_len, hash);
+        parent = nm_alloc_node(target->path, p_len, hash);
         if (IS_ERR(parent)) { err = PTR_ERR(parent); break; }
         RCU_INIT_POINTER(parent->rules, &nm_virtual_parent_rules);
 
@@ -2195,7 +2211,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         err = nm_inject_child_locked(parent, child, name, name_len);
         if (err) break;
         child = parent;
-        len = parent_len;
+        len = p_len;
     }
 
     hlist_for_each_entry_safe(parent, h_tmp, &pending, ht_node) {
