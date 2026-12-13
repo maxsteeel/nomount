@@ -244,18 +244,23 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
 }
 
 /** RCU node/inode lifecycle **/
+static atomic_t nm_node_rcu_pending = ATOMIC_INIT(0);
+
 static void nm_node_rcu_free(struct rcu_head *head)
 {
     struct nm_node *node = container_of(head, struct nm_node, rcu);
     kfree(rcu_dereference_raw(node->children));
     nm_node_put(node->parent);
     kfree(node);
+    atomic_dec(&nm_node_rcu_pending);
 }
 
 static void nm_node_put(struct nm_node *node)
 {
-    if (node && atomic_dec_and_test(&node->refs))
+    if (node && atomic_dec_and_test(&node->refs)) {
+        atomic_inc(&nm_node_rcu_pending);
         call_rcu(&node->rcu, nm_node_rcu_free);
+    }
 }
 
 static inline void nm_destroy_virtual_inode(struct inode *inode)
@@ -2717,6 +2722,8 @@ static void __exit nomount_exit(void)
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
     flush_work(&nm_reclaim_work);
     rcu_barrier();
+    while (atomic_read(&nm_node_rcu_pending))
+        rcu_barrier();
     nm_info("Unloaded successfully\n");
 }
 
