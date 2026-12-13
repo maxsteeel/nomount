@@ -145,6 +145,7 @@ struct nm_walk {
     size_t root_len;
     int has_injectable;
     int error;
+    const char *targets;
     char path[PATH_MAX];
 };
 
@@ -707,6 +708,26 @@ static int nm_check_partition(const char *mod_path, const char *part_name) {
     return nm_dir_exists(path);
 }
 
+static int nm_skip_partition_symlink(struct nm_walk *ctx)
+{
+    const char *rel = ctx->path + ctx->root_len, *name = rel + 8;
+    char real[PATH_MAX], part[PATH_MAX], dev[PATH_MAX];
+    const char *t;
+    int rc;
+
+    if (!ctx->targets || strncmp(rel, "/system/", 8) || !*name || strchr(name, '/')) return 0;
+    if (!realpath(ctx->path, real)) return 0;
+    if (strncmp(real, ctx->path, ctx->root_len) || real[ctx->root_len] != '/' || strcmp(real + ctx->root_len + 1, name)) return 0;
+    t = ctx->targets;
+    while ((rc = nm_next_partition(&t, part)) > 0)
+        if (!strcmp(part, name)) break;
+    if (rc <= 0) return 0;
+    if (nm_path_join(dev, sizeof(dev), "", name)) return 0;
+    if ((rc = nm_dir_exists(dev))) return rc > 0;
+    if (nm_path_join(dev, sizeof(dev), "/system", name)) return 0;
+    return nm_dir_exists(dev) > 0;
+}
+
 /* --- module traversal --- */
 
 static int nm_marker(int fd, const char *name) {
@@ -747,6 +768,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     if (type == DT_LNK) {
         if (fstatat(parent_fd, name, &st, 0)) return errno == ENOENT || errno == ENOTDIR ? 0 : -errno;
         type = st.st_mode >> 12;
+        if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
     }
     if (type != DT_DIR) {
@@ -791,6 +813,7 @@ done:
 static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
     char part[PATH_MAX];
     int rc;
+    ctx->targets = targets;
     while ((rc = nm_next_partition(&targets, part)) > 0) {
         if ((rc = nm_check_partition(ctx->path, part)) < 0) return rc;
         if (!rc) continue;
