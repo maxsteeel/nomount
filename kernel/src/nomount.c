@@ -564,6 +564,13 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
         }
     }
 
+#ifdef CONFIG_COMPAT
+    const bool compat_pos = in_compat_syscall();
+#else
+    const bool compat_pos = false;
+#endif
+    const loff_t pos_base = nm_pack_pos(0, 0);
+
     char name_buf[NAME_MAX + 1];
     for (u32 id = index; ; id++) {
         int name_len = 0;
@@ -594,10 +601,12 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
         if (!has_more) break;
 
         if (do_emit) {
-            ctx->pos = nm_pack_pos(id, cur_frag);
+            ctx->pos = compat_pos ? pos_base | (loff_t)(id & 0xFFFF)
+                                  : pos_base | (loff_t)id | ((loff_t)(cur_frag & 0xFFFF) << 32);
             if (unlikely(!dir_emit(ctx, name_buf, name_len, v_ino, d_type))) break;
         }
-        ctx->pos = nm_pack_pos(id + 1, next_frag);
+        ctx->pos = compat_pos ? pos_base | (loff_t)((id + 1) & 0xFFFF)
+                              : pos_base | (loff_t)(id + 1) | ((loff_t)(next_frag & 0xFFFF) << 32);
     }
 }
 
