@@ -600,31 +600,6 @@ static DIR *nm_open_dir(int parent, const char *name) {
     return d;
 }
 
-static int nm_dir_has_content(DIR *d) {
-    int result = 0;
-    for (;;) {
-        errno = 0;
-        struct dirent *e = readdir(d);
-        if (!e) { if (errno) result = -errno; break; }
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (strcmp(e->d_name, ".replace") && strcmp(e->d_name, ".remove")) { result = 1; break; }
-        unsigned char type = e->d_type;
-        if (type == DT_UNKNOWN) {
-            struct stat st;
-            if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) { result = -errno; break; }
-            type = st.st_mode >> 12;
-        }
-        if (type == DT_DIR) {
-            DIR *sub = nm_open_dir(dirfd(d), e->d_name);
-            if (!sub) { result = -errno; break; }
-            result = nm_dir_has_content(sub);
-            closedir(sub);
-            if (result) break;
-        }
-    }
-    return result;
-}
-
 /* --- module list helpers --- */
 
 static noinline int nm_mod_in_list(const char *mod_id, const char *list) {
@@ -738,27 +713,69 @@ static int nm_marker(int fd, const char *name) {
     return !S_ISDIR(st.st_mode);
 }
 
-static int nm_directory_rule(DIR *d, int check_contents) {
+struct nm_scan {
+    char *names;
+    unsigned char *types;
+    unsigned int count, cap;
+    size_t used, size;
+};
+
+static int nm_scan_dir(DIR *d, struct nm_scan *s, int *has_remove, int *has_replace)
+{
     int fd = dirfd(d);
-    int rc = nm_marker(fd, ".remove");
-    if (rc < 0) return rc;
-    if (rc) return NM_FLAG_WHITEOUT;
-    int opaque = nm_marker(fd, ".replace");
-    if (opaque < 0) return opaque;
-    if (!opaque) {
-        char value;
-        opaque = fgetxattr(fd, "trusted.overlay.opaque", &value, 1) == 1 && value == 'y';
+
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) return errno ? -errno : 0;
+        const char *name = e->d_name;
+        if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]))) continue;
+        if (!strcmp(name, ".replace") || !strcmp(name, ".remove")) {
+            int marker;
+            if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK) marker = nm_marker(fd, name);
+            else marker = e->d_type != DT_DIR;
+            if (marker < 0) return marker;
+            if (marker) {
+                if (name[3] == 'm') *has_remove = 1;
+                else *has_replace = 1;
+                continue;
+            }
+        }
+        size_t n = strlen(name) + 1;
+        if (s->used + n > s->size) {
+            size_t size = s->size ?: 512;
+            while (size < s->used + n) size <<= 1;
+            char *p = realloc(s->names, size);
+            if (!p) return -ENOMEM;
+            s->names = p;
+            s->size = size;
+        }
+        if (s->count == s->cap) {
+            unsigned int cap = s->cap ? s->cap * 2 : 16;
+            unsigned char *p = realloc(s->types, cap);
+            if (!p) return -ENOMEM;
+            s->types = p;
+            s->cap = cap;
+        }
+        memcpy(s->names + s->used, name, n);
+        s->types[s->count++] = e->d_type;
+        s->used += n;
     }
-    if (!opaque) return 0;
+}
+
+static int nm_dir_flags(int fd, int has_remove, int has_replace, int has_content,
+                        int check_contents)
+{
+    char value;
+    if (has_remove) return NM_FLAG_WHITEOUT;
+    if (!has_replace && !(fgetxattr(fd, "trusted.overlay.opaque", &value, 1) == 1 && value == 'y')) return 0;
     if (!check_contents) return NM_FLAG_OPAQUE;
-    int entries = nm_dir_has_content(d);
-    rewinddir(d);
-    if (entries < 0) return entries;
-    return entries ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
+    return has_content ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
 
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
                            unsigned char type, const struct nm_ancestor *parent) {
+    struct nm_scan scan = { 0 };
     struct stat st;
     int rc = 0;
     if (type == DT_UNKNOWN) {
@@ -784,20 +801,19 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     for (const struct nm_ancestor *a = parent; a; a = a->parent)
         if (a->dev == here.dev && a->ino == here.ino) { rc = -ELOOP; goto done; }
     unsigned cmd = ctx->payload ? ctx->payload->cmd : NM_CMD_UNSPEC;
-    int flags = nm_directory_rule(d, cmd != NM_CMD_DEL_RULE);
+    int has_remove = 0, has_replace = 0;
+    if ((rc = nm_scan_dir(d, &scan, &has_remove, &has_replace))) goto done;
+    int flags = nm_dir_flags(dirfd(d), has_remove, has_replace, scan.count > 0, cmd != NM_CMD_DEL_RULE);
     if (flags < 0) { rc = flags; goto done; }
     if (flags) nm_emit(ctx, flags);
     if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
     size_t len = strlen(ctx->path);
-    for (;;) {
-        errno = 0;
-        struct dirent *e = readdir(d);
-        if (!e) { if (errno) rc = -errno; break; }
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (e->d_type == DT_REG && ctx->catalog) continue;
-        rc = nm_append_name(ctx->path + len, sizeof(ctx->path) - len, e->d_name);
+    const char *entry = scan.names;
+    for (unsigned int i = 0; i < scan.count; i++, entry += strlen(entry) + 1) {
+        if (scan.types[i] == DT_REG && ctx->catalog) continue;
+        rc = nm_append_name(ctx->path + len, sizeof(ctx->path) - len, entry);
         if (rc) break;
-        rc = nm_walk_module(ctx, dirfd(d), e->d_name, e->d_type, &here);
+        rc = nm_walk_module(ctx, dirfd(d), entry, scan.types[i], &here);
         if (rc == -ELOOP) {
             nm_warn_loop(ctx->path);
             rc = 0;
@@ -806,6 +822,8 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         if (rc) break;
     }
 done:
+    free(scan.names);
+    free(scan.types);
     closedir(d);
     return rc;
 }
