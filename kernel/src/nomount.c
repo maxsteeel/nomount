@@ -2344,7 +2344,8 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         nm_publish_rules_locked(node, array, old);
     }
 
-    nm_invalidate_cached_child(node->path, node->path_len);
+    if (!attach_parent || !node->parent || rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)
+        nm_invalidate_cached_child(node->path, node->path_len);
     return 0;
 
 out_node: if (fresh) kfree(node);
