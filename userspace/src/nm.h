@@ -75,10 +75,14 @@ struct nm_key_payload {
 #define NM_LIST_START      (64 * 1024)
 #define NM_FLUSH_THRESHOLD (64 * 1024)
 
+enum { NM_MULTIPAGE_UNKNOWN, NM_MULTIPAGE_SUPPORTED, NM_MULTIPAGE_UNSUPPORTED };
+
 struct nm_workspace {
     struct nm_payload payload;
     char extra[NM_MAX_PAYLOAD - sizeof(struct nm_payload)];
     char cwd[PATH_MAX];
+    size_t payload_size;
+    int multipage;
 } __attribute__((aligned(4096)));
 
 _Static_assert(sizeof(struct nm_payload) == 4096, "payload must occupy one page");
@@ -480,6 +484,36 @@ static noinline int nm_send_payload(struct nm_payload *payload, size_t total_siz
     return payload->status == INT_MIN ? (ret < 0 ? -errno : -EIO) : payload->status;
 }
 
+static int nm_enable_multipage(struct nm_payload *payload) {
+    struct nm_workspace *workspace = (void *)payload;
+
+    if (workspace->multipage == NM_MULTIPAGE_UNKNOWN) {
+        unsigned int cmd = payload->cmd, arg1 = payload->arg1, data_size = payload->data_size;
+        int status = payload->status;
+
+        payload->cmd = NM_CMD_GET_VERSION;
+        int rc = nm_send_payload(payload, NM_LIST_START);
+        workspace->multipage = rc ? NM_MULTIPAGE_UNSUPPORTED : NM_MULTIPAGE_SUPPORTED;
+        workspace->payload_size = rc ? sizeof(*payload) : NM_MAX_PAYLOAD;
+        payload->cmd = cmd;
+        payload->arg1 = arg1;
+        payload->data_size = data_size;
+        payload->status = status;
+    }
+    return workspace->multipage == NM_MULTIPAGE_SUPPORTED;
+}
+
+static size_t nm_next_list_size(struct nm_payload *payload, size_t size) {
+    if (size >= NM_MAX_PAYLOAD || !nm_enable_multipage(payload)) return size;
+    size = size < NM_LIST_START ? NM_LIST_START : size * 2;
+    return size > NM_MAX_PAYLOAD ? NM_MAX_PAYLOAD : size;
+}
+
+static size_t nm_buffer_capacity(struct nm_payload *payload) {
+    size_t size = ((struct nm_workspace *)payload)->payload_size;
+    return size > sizeof(*payload) ? size - sizeof(*payload) : sizeof(payload->buffer);
+}
+
 /* --- module walk helpers --- */
 
 static const char *const nm_partitions[] = {
@@ -547,6 +581,7 @@ static int nm_flush_rules(struct nm_payload *p) {
     size_t total = sizeof(*p) + (p->data_size > sizeof(p->buffer) ? p->data_size : 0);
     int error = nm_send_payload(p, total);
     p->arg1 = p->data_size = 0;
+    if (!error) nm_enable_multipage(p);
     return error;
 }
 
@@ -571,7 +606,7 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
             if (!error) error = rc;
             continue;
         }
-        char *start = p->buffer + p->data_size, *end = p->buffer + (NM_MAX_PAYLOAD - sizeof(*p));
+        char *start = p->buffer + p->data_size, *end = p->buffer + nm_buffer_capacity(p);
         if (end - start < header) goto full;
         char *v = start + header;
         int vlen = cwd ? resolve_path(v, end, cwd, vpath, 1) : nm_append_abs_path(v, end, vpath);
@@ -1042,7 +1077,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
 
     ws->payload.cmd = NM_CMD_GET_LIST;
     ws->payload.arg1 = 0;
-    size_t list_size = NM_LIST_START;
+    size_t list_size = sizeof(ws->payload);
     int rc = nm_send_payload(&ws->payload, list_size);
     while (!rc) {
         errno = 0;
@@ -1104,7 +1139,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
             if (!rc && cat.nmaps) nm_count_mapped(&cat, v, vlen, r, rlen);
         }
         if (ws->payload.arg1 == ~0U) break;
-        if (list_size < NM_MAX_PAYLOAD) list_size *= 2;
+        list_size = nm_next_list_size(&ws->payload, list_size);
         rc = nm_send_payload(&ws->payload, list_size);
     }
     if (rc) goto skip_list;

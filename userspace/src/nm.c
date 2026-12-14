@@ -20,6 +20,7 @@ int main(int argc, char **argv) {
     }
     struct nm_payload *payload = &workspace->payload;
     struct nm_args args;
+    workspace->payload_size = sizeof(*payload);
     parse_arguments(argc, argv, &args);
     payload->magic = NOMOUNT_MAGIC_SIG;
 
@@ -177,7 +178,7 @@ int main(int argc, char **argv) {
 
             payload->cmd = is_uids ? NM_CMD_GET_UIDS : NM_CMD_GET_LIST;
             payload->arg1 = 0;
-            size_t list_size = NM_LIST_START;
+            size_t list_size = sizeof(*payload);
             do {
                 exit_code = (nm_send_payload(payload, list_size) < 0);
                 if (exit_code || payload->data_size == 0) break;
@@ -248,7 +249,7 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
-                if (payload->arg1 != ~0U && list_size < NM_MAX_PAYLOAD) list_size *= 2;
+                if (payload->arg1 != ~0U) list_size = nm_next_list_size(payload, list_size);
             } while (payload->arg1 != ~0U);
 
             if (args.is_json) list_print_literal(&output, "\n]\n");
