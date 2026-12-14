@@ -1178,14 +1178,6 @@ function refreshAppsCache() {
             } catch (e) {
                 console.warn("Failed to save apps cache to LocalStorage. Data might be too large.", e);
             }
-            
-            setTimeout(() => {
-                for (const app of allAppsCache.slice(0, 50)) {
-                    const img = new Image();
-                    img.decoding = 'async';
-                    img.src = `ksu://icon/${app.packageName}`;
-                }
-            }, 100);
 
             renderAppsIfOpen();
         } catch (e) {
@@ -1266,6 +1258,7 @@ function openAppSelector() {
     }, { root: container, rootMargin: '400px' });
 
     const bindHandlers = () => {
+        if (modal.dataset.handlersBound) return;
         searchInput.oninput = (e) => filterAndRender(e.target.value);
         document.getElementById('btn-filter-toggle').onclick = () => document.getElementById('filter-menu').classList.toggle('active');
         if (sysSwitch) sysSwitch.onchange = (e) => { 
@@ -1273,6 +1266,7 @@ function openAppSelector() {
             localStorage.setItem('nm_show_system_apps', showSystemApps);
             filterAndRender(searchInput.value);
         };
+        modal.dataset.handlersBound = '1';
     };
 
     if (allAppsCache.length > 0) {
@@ -1557,14 +1551,6 @@ function initOptionsUI() {
 
             updateLive();
         };
-        customColCard.onclick = () => {
-            originalColor = customColor;
-            history.pushState({ dialog: 'colorPresets' }, '');
-            dialogPresets.classList.add('show');
-            renderPresets();
-        };
-
-
         nmDialogClosers.presets = () => { dialogPresets.classList.remove('show'); };
         nmDialogClosers.advanced = () => {
             if (!isAdvOpen) return;
@@ -2077,15 +2063,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     loadHome(readInitialModules);
     restoreThemeFromDisk();
     document.body.classList.remove('loading');
-    if ('requestIdleCallback' in window) {
-        requestIdleCallback(() => ensureAppsCache());
-    } else {
-        setTimeout(() => ensureAppsCache(), 200);
-    }
 
     try {
-        if (!viewLoadState['view-modules']) loadModules(readInitialModules);
-        if (!viewLoadState['view-exclusions']) loadExclusions();
-        if (!viewLoadState['view-options']) loadOptions();
+        if (!viewLoadState['view-modules']) { viewLoadState['view-modules'] = true; loadModules(readInitialModules); }
+        if (!viewLoadState['view-exclusions']) { viewLoadState['view-exclusions'] = true; loadExclusions(); }
+        if (!viewLoadState['view-options']) { viewLoadState['view-options'] = true; loadOptions(); }
     } catch {}
 });
