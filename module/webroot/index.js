@@ -938,6 +938,7 @@ function buildModuleCard({ modId, realName, disable, skipMount, fileCount, statu
 async function loadModules(readModuleInfo = readModules) {
     const listContainer = document.getElementById('modules-list');
     if (!listContainer) return;
+    listContainer.classList.add('list');
     const renderId = ++currentRenderId;
 
     try {
@@ -954,6 +955,7 @@ async function loadModules(readModuleInfo = readModules) {
         listContainer.replaceChildren(frag);
     } catch (e) {
         renderTextState(listContainer, 'error-message', `Error: ${e.message}`);
+        viewLoadState['view-modules'] = false;
     }
 }
 
@@ -1052,6 +1054,7 @@ function readUiState() {
 async function loadExclusions() {
     const listContainer = document.getElementById('exclusions-list');
     if (!listContainer) return;
+    listContainer.classList.add('list');
     const loadId = ++exclusionsLoadId;
 
     try {
@@ -1078,6 +1081,7 @@ async function loadExclusions() {
     } catch (e) {
         renderTextState(listContainer, 'error-message', translate('error_loading_exclusions'));
         showToast(translate('error_loading_exclusions'));
+        viewLoadState['view-exclusions'] = false;
     }
 }
 
@@ -1325,6 +1329,7 @@ async function openAppSelector() {
 
 function renderFilteredApps(searchTerm = '') {
     const container = document.getElementById('app-list-container');
+    container.classList.add('app-list');
     const term = searchTerm.toLowerCase();
     currentlyDisplayedApps = allAppsCache.filter(app => app._search.includes(term) && (showSystemApps || !app.isSystem));
     container.replaceChildren();
