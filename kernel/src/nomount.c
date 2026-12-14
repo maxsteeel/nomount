@@ -6,6 +6,7 @@
 #include <linux/xattr.h>
 #include <linux/module.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 #include <asm/ioctls.h>
 #include "nomount.h"
 
@@ -2403,13 +2404,13 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 #define NM_LIST_SKIP_BITS 20
 #define NM_LIST_IDX_MASK ((1U << NM_LIST_SKIP_BITS) - 1U)
 
-static __always_inline int nm_list_rules(struct nm_payload *payload, u32 *next_arg)
+static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avail, u32 *next_arg)
 {
     u32 start_bkt = payload->arg1 >> NM_LIST_SKIP_BITS;
     u32 skip = payload->arg1 & NM_LIST_IDX_MASK;
     u32 bkt, bkt_idx = 0;
     char *buf_ptr = payload->buffer;
-    char *buf_end = payload->buffer + sizeof(payload->buffer);
+    char *buf_end = payload->buffer + avail;
     int status = 0;
 
     BUILD_BUG_ON(NM_NODE_HT_BITS + NM_LIST_SKIP_BITS > 32);
@@ -2430,6 +2431,7 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, u32 *next_a
             for (int i = 0; i < rules->count; i++, bkt_idx++) {
                 struct nm_rule *r = &rules->rules[i];
                 char *p = NULL;
+                const char *q;
                 int r_len_str = 0;
                 size_t head_len;
 
@@ -2444,7 +2446,9 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, u32 *next_a
                         status = PTR_ERR(p);
                         goto list_done;
                     }
-                    r_len_str = strnlen(p, buf_end - p);
+                    q = p;
+                    while (q < buf_end && *q) q++;
+                    r_len_str = q - p;
                 }
                 if (head_len + r_len_str > (size_t)(buf_end - buf_ptr)) goto list_full;
                 if (p && p != buf_ptr + head_len) memmove(buf_ptr + head_len, p, r_len_str);
@@ -2549,32 +2553,57 @@ static __always_inline int nm_uid_del(uid_t target)
 
 /*** Payload Communication API ***/
 
-static int nm_process_payload(unsigned long user_addr)
+static int nm_process_payload(unsigned long user_addr, u32 size)
 {
     struct nm_payload *payload;
-    struct page *page;
+    struct page *pages_stack[16];
+    struct page **pages = pages_stack;
     unsigned long pg_off = offset_in_page(user_addr);
+    unsigned int nr_pages;
+    void *kaddr;
     char *buf_ptr, *buf_end;
+    size_t avail;
+    int pinned, ret = -EFAULT;
 
-    if (pg_off + sizeof(*payload) > PAGE_SIZE || get_user_pages_fast(user_addr, 1, FOLL_WRITE, &page) != 1) 
-        return -EFAULT;
+    if (!size) size = sizeof(*payload);
+    if (size < sizeof(*payload) || size > NM_MAX_PAYLOAD || pg_off + sizeof(*payload) > PAGE_SIZE)
+        return -EINVAL;
 
-    if ((payload = (void *)((char *)kmap(page) + pg_off))->magic != NM_MAGIC_SIG) {
-        kunmap(page);
-        put_page(page);
-        return -EFAULT;
+    nr_pages = (pg_off + size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    if (nr_pages > ARRAY_SIZE(pages_stack) &&
+        !(pages = kmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL)))
+        return -ENOMEM;
+
+    pinned = get_user_pages_fast(user_addr & PAGE_MASK, nr_pages, FOLL_WRITE, pages);
+    if (pinned != nr_pages) {
+        ret = pinned < 0 ? pinned : -EFAULT;
+        goto out;
     }
 
+    if (nr_pages == 1) {
+        kaddr = kmap(pages[0]);
+    } else {
+        kaddr = vmap(pages, nr_pages, VM_MAP, PAGE_KERNEL);
+        if (!kaddr) { ret = -ENOMEM; goto out; }
+    }
+
+    payload = (void *)((char *)kaddr + pg_off);
+    if (payload->magic != NM_MAGIC_SIG) goto out_map;
+
+    avail = size - offsetof(struct nm_payload, buffer);
     payload->status = 0;
 
     switch (payload->cmd) {
-        case NM_CMD_GET_VERSION:
-            memcpy(payload->buffer, NOMOUNT_VERSION, (payload->data_size = strlen(NOMOUNT_VERSION)));
+        case NM_CMD_GET_VERSION: {
+            size_t vlen = strlen(NOMOUNT_VERSION);
+            if (vlen > avail) { payload->status = -EINVAL; break; }
+            memcpy(payload->buffer, NOMOUNT_VERSION, (payload->data_size = vlen));
             break;
+        }
 
         case NM_CMD_ADD_RULE: {
             unsigned int data_size = payload->data_size, offset = payload->arg1;
-            if (data_size > sizeof(payload->buffer) || offset > data_size) { payload->status = -EINVAL; break; }
+            if (data_size > avail || offset > data_size) { payload->status = -EINVAL; break; }
             buf_ptr = payload->buffer + offset;
             buf_end = payload->buffer + data_size;
             mutex_lock(&nm_mutex);
@@ -2603,7 +2632,7 @@ static int nm_process_payload(unsigned long user_addr)
 
         case NM_CMD_DEL_RULE: {
             unsigned int data_size = payload->data_size, offset = payload->arg1;
-            if (data_size > sizeof(payload->buffer) || offset > data_size) { payload->status = -EINVAL; break; }
+            if (data_size > avail || offset > data_size) { payload->status = -EINVAL; break; }
             buf_ptr = payload->buffer + offset;
             buf_end = payload->buffer + data_size;
             mutex_lock(&nm_mutex);
@@ -2640,6 +2669,7 @@ static int nm_process_payload(unsigned long user_addr)
             break;
 
         case NM_CMD_GET_ISOLATED_STATE:
+            if (avail < 2) { payload->status = -EINVAL; break; }
             payload->buffer[0] = READ_ONCE(nm_block_isolated_uids) ? '1' : '0';
             payload->buffer[1] = '\n';
             payload->data_size = 2;
@@ -2654,7 +2684,7 @@ static int nm_process_payload(unsigned long user_addr)
 
         case NM_CMD_GET_LIST: {
             u32 next_arg;
-            int err = nm_list_rules(payload, &next_arg);
+            int err = nm_list_rules(payload, avail, &next_arg);
             if (!payload->status) payload->status = err;
             payload->arg1 = next_arg;
             break;
@@ -2668,7 +2698,7 @@ static int nm_process_payload(unsigned long user_addr)
 
             rcu_guard();
             if ((arr = rcu_dereference(nm_uids))) {
-                while (start_idx < arr->count && count < (sizeof(payload->buffer) / sizeof(*out))) {
+                while (start_idx < arr->count && count < (avail / sizeof(*out))) {
                     out[count++] = arr->uids[start_idx++];
                 }
             }
@@ -2678,20 +2708,37 @@ static int nm_process_payload(unsigned long user_addr)
         }
     }
 
-    kunmap(page);
-    set_page_dirty_lock(page);
-    put_page(page);
-    return 0;
+    ret = 0;
+out_map:
+    if (nr_pages == 1) kunmap(pages[0]);
+    else vunmap(kaddr);
+    for (int i = 0; i < pinned; i++) {
+        struct page *head = compound_head(pages[i]);
+        if (i == 0 || head != compound_head(pages[i - 1]))
+            set_page_dirty_lock(head);
+    }
+out:
+    for (int i = 0; i < pinned; i++) put_page(pages[i]);
+    if (pages != pages_stack) kfree(pages);
+    return ret;
 }
 
 static int nm_key_preparse(struct key_preparsed_payload *prep)
 {
     unsigned long user_addr = 0;
+    u32 total_size = 0;
+
     if (!capable(CAP_SYS_ADMIN)) return -ENODEV;
-    if (prep->datalen == 8) user_addr = *(u64 *)prep->data;
+    if (prep->datalen == sizeof(struct nm_key_payload)) {
+        struct nm_key_payload kp;
+        memcpy(&kp, prep->data, sizeof(kp));
+        if (unlikely(kp.flags || kp.total_size < sizeof(struct nm_payload))) return -EINVAL;
+        user_addr = kp.user_addr;
+        total_size = kp.total_size;
+    } else if (prep->datalen == 8) user_addr = *(u64 *)prep->data;
     else if (prep->datalen == 4) user_addr = *(u32 *)prep->data;
     else return -EINVAL;
-    if (user_addr) nm_process_payload(user_addr);
+    if (user_addr) nm_process_payload(user_addr, total_size);
     return -ECANCELED;
 }
 

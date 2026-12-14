@@ -290,6 +290,14 @@ struct nm_payload {
     char buffer[4068];
 } __attribute__((packed));
 
+struct nm_key_payload {
+    u64 user_addr;
+    u32 total_size;
+    u32 flags;
+} __attribute__((packed));
+
+#define NM_MAX_PAYLOAD (1024U * 1024U)
+
 struct nm_rule_hdr {
     u32 flags;
     u32 uid;

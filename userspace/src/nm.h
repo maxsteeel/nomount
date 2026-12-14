@@ -65,13 +65,24 @@ struct nm_payload {
     char buffer[4068];
 } __attribute__((packed));
 
+struct nm_key_payload {
+    unsigned long long user_addr;
+    unsigned int total_size;
+    unsigned int flags;
+} __attribute__((packed));
+
+#define NM_MAX_PAYLOAD     (1024 * 1024)
+#define NM_LIST_START      (64 * 1024)
+#define NM_FLUSH_THRESHOLD (64 * 1024)
 
 struct nm_workspace {
     struct nm_payload payload;
+    char extra[NM_MAX_PAYLOAD - sizeof(struct nm_payload)];
     char cwd[PATH_MAX];
 } __attribute__((aligned(4096)));
 
 _Static_assert(sizeof(struct nm_payload) == 4096, "payload must occupy one page");
+_Static_assert(sizeof(struct nm_key_payload) == 16, "key payload must stay 16 bytes");
 _Static_assert(__builtin_offsetof(struct nm_workspace, payload) == 0, "payload must start at the workspace boundary");
 
 struct nm_rule_hdr {
@@ -453,10 +464,19 @@ static noinline int nm_invalid_path(const char *path, int error) {
     return error;
 }
 
-static noinline int nm_send_payload(struct nm_payload *payload) {
+static noinline int nm_send_payload(struct nm_payload *payload, size_t total_size) {
+    long ret;
     payload->status = INT_MIN;
-    unsigned long ptr = (unsigned long)payload;
-    long ret = syscall(SYS_add_key, "nomount", "trigger", &ptr, sizeof(ptr), -1);
+    if (total_size > sizeof(struct nm_payload)) {
+        struct nm_key_payload kp = {
+            .user_addr = (unsigned long long)(unsigned long)payload,
+            .total_size = (unsigned int)total_size,
+        };
+        ret = syscall(SYS_add_key, "nomount", "trigger", &kp, sizeof(kp), -1);
+    } else {
+        unsigned long ptr = (unsigned long)payload;
+        ret = syscall(SYS_add_key, "nomount", "trigger", &ptr, sizeof(ptr), -1);
+    }
     return payload->status == INT_MIN ? (ret < 0 ? -errno : -EIO) : payload->status;
 }
 
@@ -524,7 +544,8 @@ static noinline void nm_warn_loop(const char *path) {
 
 static int nm_flush_rules(struct nm_payload *p) {
     if (!p->data_size) return 0;
-    int error = nm_send_payload(p);
+    size_t total = sizeof(*p) + (p->data_size > sizeof(p->buffer) ? p->data_size : 0);
+    int error = nm_send_payload(p, total);
     p->arg1 = p->data_size = 0;
     return error;
 }
@@ -545,7 +566,12 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
     int error = 0;
     unsigned header = p->cmd == NM_CMD_ADD_RULE ? sizeof(struct nm_rule_hdr) : sizeof(struct nm_del_hdr);
     for (;;) {
-        char *start = p->buffer + p->data_size, *end = p->buffer + sizeof(p->buffer);
+        if (p->data_size >= NM_FLUSH_THRESHOLD) {
+            int rc = nm_flush_rules(p);
+            if (!error) error = rc;
+            continue;
+        }
+        char *start = p->buffer + p->data_size, *end = p->buffer + (NM_MAX_PAYLOAD - sizeof(*p));
         if (end - start < header) goto full;
         char *v = start + header;
         int vlen = cwd ? resolve_path(v, end, cwd, vpath, 1) : nm_append_abs_path(v, end, vpath);
@@ -1016,7 +1042,8 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
 
     ws->payload.cmd = NM_CMD_GET_LIST;
     ws->payload.arg1 = 0;
-    int rc = nm_send_payload(&ws->payload);
+    size_t list_size = NM_LIST_START;
+    int rc = nm_send_payload(&ws->payload, list_size);
     while (!rc) {
         errno = 0;
         struct dirent *e = readdir(d);
@@ -1077,7 +1104,8 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
             if (!rc && cat.nmaps) nm_count_mapped(&cat, v, vlen, r, rlen);
         }
         if (ws->payload.arg1 == ~0U) break;
-        rc = nm_send_payload(&ws->payload);
+        if (list_size < NM_MAX_PAYLOAD) list_size *= 2;
+        rc = nm_send_payload(&ws->payload, list_size);
     }
     if (rc) goto skip_list;
 

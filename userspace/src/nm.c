@@ -3,6 +3,7 @@
  */
 #include "nm.h"
 #include <sys/file.h>
+#include <sys/mman.h>
 
 /* --- MAIN --- */
 int main(int argc, char **argv) {
@@ -12,15 +13,19 @@ int main(int argc, char **argv) {
     }
 
     int exit_code = 1;
-    struct nm_workspace workspace;
-    struct nm_payload *payload = &workspace.payload;
+    struct nm_workspace *workspace = mmap(NULL, sizeof(*workspace), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (workspace == MAP_FAILED) {
+        print_literal("nm: out of memory\n");
+        return 1;
+    }
+    struct nm_payload *payload = &workspace->payload;
     struct nm_args args;
     parse_arguments(argc, argv, &args);
     payload->magic = NOMOUNT_MAGIC_SIG;
 
-    if (args.action == ACTION_MODULE_LIST) return cmd_module_list(&workspace, &args);
+    if (args.action == ACTION_MODULE_LIST) return cmd_module_list(workspace, &args);
     if (args.action == ACTION_MODULE_LOAD || args.action == ACTION_MODULE_UNLOAD)
-        return cmd_module_load_or_unload(&workspace, &args, args.action == ACTION_MODULE_LOAD);
+        return cmd_module_load_or_unload(workspace, &args, args.action == ACTION_MODULE_LOAD);
 
     int p_count = 0, needs_cwd = 0;
     if (argc >= 2) {
@@ -80,7 +85,7 @@ int main(int argc, char **argv) {
             if (p_count % step) { print_literal("nm: paths must be supplied in <vpath> <rpath> pairs\n"); goto do_exit; }
 
             const char *cwd = "/";
-            if (needs_cwd && !(cwd = getcwd(workspace.cwd, PATH_MAX)))
+            if (needs_cwd && !(cwd = getcwd(workspace->cwd, PATH_MAX)))
                 return nm_error("getcwd", -errno);
             int target_cmd = (args.action == ACTION_RULE_DEL) ? NM_CMD_DEL_RULE : NM_CMD_ADD_RULE;
 
@@ -114,7 +119,7 @@ int main(int argc, char **argv) {
                 unsigned int uid = 0;
                 nm_parse_uid(argv[i], &uid);
                 payload->target_uid = uid;
-                exit_code |= (nm_send_payload(payload) < 0);
+                exit_code |= (nm_send_payload(payload, sizeof(struct nm_payload)) < 0);
             }
             break;
         }
@@ -122,7 +127,7 @@ int main(int argc, char **argv) {
         case ACTION_BLOCK_ISOLATED_UIDS: {
             if (p_count == 0) {
                 payload->cmd = NM_CMD_GET_ISOLATED_STATE;
-                exit_code = (nm_send_payload(payload) < 0);
+                exit_code = (nm_send_payload(payload, sizeof(struct nm_payload)) < 0);
                 if (exit_code == 0 && payload->data_size > 0)
                     print_strn(payload->buffer, payload->data_size);
             } else {
@@ -134,27 +139,27 @@ int main(int argc, char **argv) {
                 } else {
                     goto do_exit;
                 }
-                exit_code = (nm_send_payload(payload) < 0);
+                exit_code = (nm_send_payload(payload, sizeof(struct nm_payload)) < 0);
             }
             break;
         }
 
         case ACTION_CLEAR_ALL: {
             payload->cmd = NM_CMD_CLEAR_ALL;
-            exit_code = (nm_send_payload(payload) < 0);
+            exit_code = (nm_send_payload(payload, sizeof(struct nm_payload)) < 0);
             break;
         }
 
         case ACTION_RULE_CLEAR:
         case ACTION_UID_CLEAR: {
             payload->cmd = (args.action == ACTION_RULE_CLEAR) ? NM_CMD_CLEAR_RULES : NM_CMD_CLEAR_UIDS;
-            exit_code = (nm_send_payload(payload) < 0);
+            exit_code = (nm_send_payload(payload, sizeof(struct nm_payload)) < 0);
             break;
         }
 
         case ACTION_VERSION: {
             payload->cmd = NM_CMD_GET_VERSION;
-            if (nm_send_payload(payload) == 0) {
+            if (nm_send_payload(payload, sizeof(struct nm_payload)) == 0) {
                 payload->buffer[payload->data_size++] = '\n';
                 print_strn(payload->buffer, payload->data_size);
                 exit_code = 0;
@@ -164,7 +169,7 @@ int main(int argc, char **argv) {
 
         case ACTION_RULE_LIST:
         case ACTION_UID_LIST: {
-            struct nm_output output = { workspace.cwd, 0, STDOUT_FILENO };
+            struct nm_output output = { workspace->cwd, 0, STDOUT_FILENO };
             int is_uids = (args.action == ACTION_UID_LIST);
             if (is_uids) args.is_json = 1;
             if (args.is_json) list_print_literal(&output, "[\n");
@@ -172,8 +177,9 @@ int main(int argc, char **argv) {
 
             payload->cmd = is_uids ? NM_CMD_GET_UIDS : NM_CMD_GET_LIST;
             payload->arg1 = 0;
+            size_t list_size = NM_LIST_START;
             do {
-                exit_code = (nm_send_payload(payload) < 0);
+                exit_code = (nm_send_payload(payload, list_size) < 0);
                 if (exit_code || payload->data_size == 0) break;
 
                 char *data = payload->buffer;
@@ -242,6 +248,7 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
+                if (payload->arg1 != ~0U && list_size < NM_MAX_PAYLOAD) list_size *= 2;
             } while (payload->arg1 != ~0U);
 
             if (args.is_json) list_print_literal(&output, "\n]\n");
