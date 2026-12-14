@@ -1115,62 +1115,93 @@ function readAppsCache() {
     }
 }
 
+function ksuPm() {
+    return (typeof ksu !== 'undefined' && typeof ksu.pm === 'function') ? ksu.pm() : null;
+}
+
+async function listAppEntries() {
+    const pm = ksuPm();
+    if (pm && typeof pm.listPackages === 'function' && typeof pm.getPackagesInfo === 'function') {
+        try {
+            const pkgs = JSON.parse(pm.listPackages('all') || '[]');
+            if (Array.isArray(pkgs) && pkgs.length > 0) {
+                const out = [];
+                for (let i = 0; i < pkgs.length; i += 200) {
+                    const info = JSON.parse(pm.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + 200))) || '[]');
+                    if (Array.isArray(info)) {
+                        for (const app of info) {
+                            if (app && !app.error) out.push(app);
+                        }
+                    }
+                    await delay(15);
+                }
+                if (out.length) return out;
+            }
+        } catch (e) {
+            console.warn('ksu.pm package scan failed, falling back to legacy scan', e);
+        }
+    }
+
+    let pkgsRaw = ksu.listPackages('all');
+    let retries = 6;
+    while ((!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') && retries > 0) {
+        await delay(500);
+        pkgsRaw = ksu.listPackages('all');
+        retries--;
+    }
+    if (!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') return null;
+
+    const pkgs = JSON.parse(pkgsRaw);
+    const tempCache = [];
+    for (let i = 0; i < pkgs.length; i += 200) {
+        const chunkInfo = ksu.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + 200)));
+        if (chunkInfo) tempCache.push(...JSON.parse(chunkInfo));
+        await delay(15);
+    }
+
+    // legacy fallback: pm shell resolves per-user UIDs/clones
+    const uidEntries = await getRealUidEntries();
+    const seenPkg = new Set();
+    const expanded = [];
+    for (const app of tempCache) {
+        if (seenPkg.has(app.packageName)) continue;
+        seenPkg.add(app.packageName);
+
+        const instances = uidEntries.get(app.packageName);
+        if (!instances || instances.length === 0) { expanded.push(app); continue; }
+        for (const { uid, userId } of instances) {
+            expanded.push({ ...app, uid, userId, isClone: userId !== '0' });
+        }
+    }
+    return expanded;
+}
+
 function refreshAppsCache() {
     if (appLoadingPromise) return appLoadingPromise;
     appLoadingPromise = (async () => {
         try {
             let ksuWait = 10;
-            while ((typeof ksu === 'undefined' || !ksu.listPackages) && ksuWait > 0) {
+            while ((typeof ksu === 'undefined' || (!ksu.listPackages && !ksu.pm)) && ksuWait > 0) {
                 await delay(200); ksuWait--;
             }
-            if (typeof ksu === 'undefined' || !ksu.listPackages) throw new Error("KSU interface not ready");
+            if (typeof ksu === 'undefined' || (!ksu.listPackages && !ksu.pm)) throw new Error("KSU interface not ready");
 
-            let pkgsRaw = ksu.listPackages("all");
-            let retries = 6;
-            while ((!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') && retries > 0) {
-                await delay(500);
-                pkgsRaw = ksu.listPackages("all");
-                retries--;
-            }
+            const entries = await listAppEntries();
+            if (!entries) return;
 
-            if (!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') return;
-            const pkgs = JSON.parse(pkgsRaw);
-            const chunkSize = 200;
-            const tempCache = [];
-
-            for (let i = 0; i < pkgs.length; i += chunkSize) {
-                const chunkInfo = ksu.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + chunkSize)));
-                if (chunkInfo) tempCache.push(...JSON.parse(chunkInfo));
-                await delay(15); 
-            }
-
-            // uses pm to list package uid per user, keep ksu's label/isSystem
-            const uidEntries = await getRealUidEntries();
-            const seenPkg = new Set(); // package already seen / previously appeared
-            const expandedCache = [];
-            for (const app of tempCache) {
-                // ksu.listPackages("all") already lists a multi-user app more than once
-                // (with a wrong/duplicate uid), so we dedupe by name here since the
-                // real instance count comes from pm (uidEntries) below, not from ksu
-                if (seenPkg.has(app.packageName)) continue;
-                seenPkg.add(app.packageName);
-
-                const instances = uidEntries.get(app.packageName);
-                if (!instances || instances.length === 0) { expandedCache.push(app); continue; }
-                for (const { uid, userId } of instances) {
-                    expandedCache.push({ ...app, uid, userId, isClone: userId !== '0' });
-                }
-            }
-
-            allAppsCache = expandedCache.map(app => ({
-                uid: String(app.uid),
-                packageName: app.packageName,
-                appLabel: app.appLabel || app.packageName,
-                isSystem: Boolean(app.isSystem),
-                isClone: Boolean(app.isClone),
-                userId: app.userId,
-                _search: (app.appLabel || app.packageName).toLowerCase() + app.packageName.toLowerCase()
-            })).sort((a, b) => a.appLabel < b.appLabel ? -1 : (a.appLabel > b.appLabel ? 1 : 0));
+            allAppsCache = entries.map(app => {
+                const uid = String(app.uid);
+                const userId = app.userId ?? String(Math.floor(Number(uid) / 100000));
+                return {
+                    uid,
+                    packageName: app.packageName,
+                    appLabel: app.appLabel || app.packageName,
+                    isSystem: Boolean(app.isSystem),
+                    isClone: Boolean(app.isClone) || String(userId) !== '0',
+                    userId: String(userId),
+                    _search: (app.appLabel || app.packageName).toLowerCase() + app.packageName.toLowerCase()
+                };
+            }).sort((a, b) => a.appLabel < b.appLabel ? -1 : (a.appLabel > b.appLabel ? 1 : 0));
 
             try {
                 localStorage.setItem('nm_apps_cache', JSON.stringify(allAppsCache));
