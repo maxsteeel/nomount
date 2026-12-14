@@ -188,6 +188,12 @@ function renderEmptyState(container, face, text) {
         )
     );
 }
+function renderSkeletonList(container, count = 6, itemClass = '') {
+    if (!container) return;
+    const list = el('div', { class: 'skeleton-list' });
+    for (let i = 0; i < count; i++) list.appendChild(el('div', { class: `skeleton-item ${itemClass}`.trim() }));
+    container.replaceChildren(list);
+}
 
 // Icons
 customElements.define('md-icon', class extends HTMLElement {});
@@ -323,19 +329,19 @@ function hexToHSL(hex) {
 const _PALETTE_ROLES = {
     light: {
         primary:                ['primary', 40, 0.85],
-        onPrimary:              ['primary', 90, 0.40],
-        primaryContainer:       ['primary', 90, 0.55],
-        onPrimaryContainer:     ['primary', 10, 0.75],
-        secondaryContainer:     ['secondary', 35, 0.50],
-        onSecondaryContainer:   ['secondary', 90, 0.45],
-        surface:                ['neutral', 98, 0.40],
-        background:             ['neutral', 92, 0.80],
-        surfaceContainer:       ['neutral', 88, 0.40],
-        surfaceContainerHigh:   ['neutral', 90, 0.50],
-        surfaceContainerHighest:['neutral', 94, 0.60],
+        onPrimary:              ['primary', 100, 0.00],
+        primaryContainer:       ['primary', 90, 0.60],
+        onPrimaryContainer:     ['primary', 10, 0.80],
+        secondaryContainer:     ['secondary', 30, 0.75],
+        onSecondaryContainer:   ['secondary', 100, 0.90],
+        surface:                ['neutral', 96, 0.60],
+        background:             ['neutral', 98, 0.60],
+        surfaceContainer:       ['neutral', 94, 0.85],
+        surfaceContainerHigh:   ['neutral', 92, 0.65],
+        surfaceContainerHighest:['neutral', 90, 0.65],
         onSurface:              ['neutral', 10, 0.80],
-        onSurfaceVariant:       ['neutralVariant', 30, 0.16],
-        outline:                ['neutralVariant', 50, 0.20],
+        onSurfaceVariant:       ['neutralVariant', 30, 0.20],
+        outline:                ['neutralVariant', 50, 0.24],
         error:                  ['error', 40, 0.85],
         onError:                ['error', 100, 0.00],
         errorContainer:         ['error', 90, 0.55],
@@ -367,11 +373,11 @@ const _PALETTE_ROLES = {
 };
 
 _PALETTE_ROLES.amoled = Object.assign({}, _PALETTE_ROLES.dark, {
-    surface:                ['neutral', 0, 0],
-    background:             ['neutral', 0, 0],
-    surfaceContainer:       ['neutral', 4, 0.08],
-    surfaceContainerHigh:   ['neutral', 8, 0.12],
-    surfaceContainerHighest:['neutral', 12, 0.16],
+    surface:                ['neutral', 4, 0.20],
+    background:             ['neutral', 2, 0.20],
+    surfaceContainer:       ['neutral', 8, 0.20],
+    surfaceContainerHigh:   ['neutral', 12, 0.20],
+    surfaceContainerHighest:['neutral', 16, 0.20],
 });
 
 const _PALETTE_HUES = {
@@ -395,7 +401,7 @@ const hslToHex = (h, s, l) => {
 
 function _tone(h, s, tone) {
     const t = tone / 100;
-    const bell = Math.pow(Math.sin(Math.PI * t), 0.9);
+    const bell = Math.pow(Math.sin(Math.PI * t), t > 0.5 ? 0.35 : 0.55);
     const sat = Math.min(1, s * bell);
     return hslToHex(h * 360, sat * 100, tone);
 }
@@ -1306,7 +1312,7 @@ async function openAppSelector() {
         return;
     }
 
-    container.replaceChildren(el('div', { class: 'loading-spinner' }, translate('loading') || 'Loading apps...'));
+    renderSkeletonList(container, 8);
     await delay(0);
     try {
         await ensureAppsCache();
@@ -1701,6 +1707,7 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
     if (!container || !indicator) return;
 
     let startY = 0, pullDist = 0;
+    const hiddenY = -56;
 
     container.addEventListener('touchstart', (e) => {
         if (!isGlobalLoading && container.scrollTop <= 0 && canRefresh()) {
@@ -1717,7 +1724,7 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
         
         if (pullDist > 0 && container.scrollTop <= 0) {
             if (e.cancelable) e.preventDefault(); 
-            indicator.style.transform = `translate3d(0, ${Math.min(pullDist, threshold)}px, 0)`;
+            indicator.style.transform = `translate3d(0, ${Math.min(pullDist, threshold) + hiddenY}px, 0)`;
             indicator.style.opacity = Math.min(1, pullDist / threshold);
             if (indicatorIcon) indicatorIcon.style.transform = `rotate(${Math.min(180, (pullDist / threshold) * 180)}deg)`;
         }
@@ -1725,12 +1732,12 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
 
     container.addEventListener('touchend', async () => {
         if (startY === 0 || isGlobalLoading) return;
-        indicator.style.transition = 'all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275)';
+        indicator.style.transition = 'transform 0.25s cubic-bezier(0.2, 0, 0, 1), opacity 0.2s ease';
 
         if (pullDist >= threshold) {
             isGlobalLoading = true; 
             indicator.classList.add('refreshing');
-            indicator.style.transform = `translate3d(0, ${threshold - 6}px, 0)`; 
+            indicator.style.transform = `translate3d(0, ${threshold + hiddenY}px, 0)`; 
             indicator.style.opacity = '1';
 
             try { 
@@ -1750,7 +1757,7 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
     function resetIndicator() {
         isGlobalLoading = false; 
         indicator.classList.remove('refreshing');
-        indicator.style.transform = 'translate3d(0, 0, 0)'; 
+        indicator.style.transform = `translate3d(0, ${hiddenY}px, 0)`; 
         indicator.style.opacity = '0';
         setTimeout(() => { if (indicatorIcon) indicatorIcon.style.transform = 'rotate(0deg)'; }, 300);
     }
@@ -2050,9 +2057,7 @@ function initDelegationAndAttach() {
     });
 
     attachPullToRefresh('#app-list-container', '#app-modal-refresh-indicator', 70, async () => {
-        document.getElementById('app-list-container').replaceChildren(
-            el('div', { class: 'loading-spinner' }, translate('loading') || 'Refreshing...')
-        );
+        renderSkeletonList(document.getElementById('app-list-container'), 8);
         await ensureAppsCache(true);
         await filterAndRender(document.getElementById('app-search-input')?.value || '');
     });
