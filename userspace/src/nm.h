@@ -144,6 +144,7 @@ struct nm_walk {
     int module_index;
     size_t root_len;
     int has_injectable;
+    int retry;
     int error;
     const char *targets;
     char path[PATH_MAX];
@@ -791,7 +792,12 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         type = st.st_mode >> 12;
     }
     if (type == DT_LNK) {
-        if (fstatat(parent_fd, name, &st, 0)) return errno == ENOENT || errno == ENOTDIR ? 0 : -errno;
+        if (fstatat(parent_fd, name, &st, 0)) {
+            if (errno != ENOENT && errno != ENOTDIR) return -errno;
+            /* The target may be a rule still queued in this batch. */
+            ctx->retry = 1;
+            return 0;
+        }
         type = st.st_mode >> 12;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
@@ -881,6 +887,7 @@ static int nm_module_skip_reason(const char *mod_path, const char *mod_name)
 
 static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, const char *targets, int is_load)
 {
+    static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
     struct nm_walk ctx = { .payload = payload };
     int rc = 0;
 
@@ -888,19 +895,21 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
     else if ((rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
         payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
-        payload->arg1 = payload->data_size = 0;
-        rc = nm_walk_partitions(&ctx, targets);
-        if (!rc) {
-            int flush = nm_flush_rules(payload);
-            int queue = ctx.error;
-            int dup = is_load && (flush == -EEXIST || queue == -EEXIST);
+        for (int pass = 0; ; pass++) {
+            int flush, queue, dup;
+            payload->arg1 = payload->data_size = 0;
+            ctx.retry = 0;
+            ctx.error = 0;
+            rc = nm_walk_partitions(&ctx, targets);
+            if (rc) break;
+            flush = nm_flush_rules(payload);
+            queue = ctx.error;
+            dup = is_load && (flush == -EEXIST || queue == -EEXIST);
             if (is_load && flush == -EEXIST) flush = 0;
             if (is_load && queue == -EEXIST) queue = 0;
             rc = queue ? queue : flush;
-            if (!rc && dup) {
-                static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
-                write_strn(STDERR_FILENO, note, sizeof(note) - 1);
-            }
+            if (!rc && dup && !pass) write_strn(STDERR_FILENO, note, sizeof(note) - 1);
+            if (rc || !is_load || !ctx.retry || pass) break;
         }
     } else if (!rc) rc = -ENOTDIR;
     return rc;
