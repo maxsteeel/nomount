@@ -173,7 +173,6 @@ static int nm_catalog_add_module(struct nm_catalog *cat, const char *mod_id, con
     if (!m->mod_id || !m->name || !m->root) return -ENOMEM;
     m->disable = disable;
     m->skip = skip;
-    m->first_map = cat->nmaps;
     return cat->nmods++;
 }
 
@@ -214,13 +213,22 @@ static int nm_path_prefix(const char *path, size_t len, const char *prefix, size
     return n <= len && (n == len || path[n] == '/') && !memcmp(path, prefix, n);
 }
 
-static void nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t vlen, const char *real, size_t rlen) {
+static int nm_count_direct(struct nm_catalog *cat, const char *real, size_t rlen) {
+    if (!rlen) return 0;
     for (int i = 0; i < cat->nmods; i++) {
         struct nm_modinfo *m = &cat->mods[i];
         if (nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
             m->count++;
-            continue;
+            return 1;
         }
+    }
+    return 0;
+}
+
+static void nm_count_mapped(struct nm_catalog *cat, const char *virtual, size_t vlen,
+                            const char *real, size_t rlen) {
+    for (int i = 0; i < cat->nmods; i++) {
+        struct nm_modinfo *m = &cat->mods[i];
         for (int k = 0; k < m->nmaps; k++) {
             struct nm_mapping *mp = &cat->maps[m->first_map + k];
             size_t vl = strlen(mp->vpath);
@@ -1008,7 +1016,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
         if (mod_id[0] == '.' || !strcmp(mod_id, "nomount")) continue;
         if (args->mod_only && !nm_mod_in_list(mod_id, args->mod_only)) continue;
         char mod_path[PATH_MAX], prop_path[PATH_MAX], name[256];
-        struct nm_walk ctx = { .catalog = ws->payload.data_size ? &cat : NULL };
+        struct nm_walk ctx = { 0 };
         if ((rc = nm_path_join(mod_path, sizeof(mod_path), modules_dir, mod_id))) break;
         if ((rc = nm_dir_exists(mod_path)) < 0) break;
         if (!rc) continue;
@@ -1026,7 +1034,6 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
         if (!skip && errno != ENOENT && errno != ENOTDIR) { rc = -errno; break; }
         int index = nm_catalog_add_module(&cat, mod_id, name, ctx.path, disable, skip);
         if (index < 0) { rc = -ENOMEM; break; }
-        ctx.module_index = index;
         rc = nm_walk_partitions(&ctx, targets);
         if (!rc) rc = ctx.error;
         cat.mods[index].has_injectable = ctx.has_injectable;
@@ -1034,6 +1041,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
     }
     closedir(d);
 
+    int walked = 0;
     while (!rc && ws->payload.data_size) {
         char *data = ws->payload.buffer;
         int pos = 0;
@@ -1043,8 +1051,21 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
             pos += sizeof(*h);
             char *v = data + pos; pos += vlen;
             char *r = data + pos; pos += rlen;
-            if (vlen >= PATH_MAX || rlen >= PATH_MAX) continue;
-            nm_catalog_count(&cat, v, vlen, r, rlen);
+            if ((h->flags & NM_FLAG_VIRTUAL_DIR) || vlen >= PATH_MAX || rlen >= PATH_MAX) continue;
+            if (nm_count_direct(&cat, r, rlen)) continue;
+            if (!walked) {
+                walked = 1;
+                for (int i = 0; i < cat.nmods && !rc; i++) {
+                    struct nm_modinfo *m = &cat.mods[i];
+                    if (!m->has_injectable) continue;
+                    struct nm_walk wctx = { .catalog = &cat, .module_index = i, .root_len = strlen(m->root) };
+                    memcpy(wctx.path, m->root, wctx.root_len + 1);
+                    m->first_map = cat.nmaps;
+                    rc = nm_walk_partitions(&wctx, targets);
+                    if (!rc) rc = wctx.error;
+                }
+            }
+            if (!rc && cat.nmaps) nm_count_mapped(&cat, v, vlen, r, rlen);
         }
         if (ws->payload.arg1 == ~0U) break;
         rc = nm_send_payload(&ws->payload);
