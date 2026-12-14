@@ -1133,7 +1133,7 @@ async function listAppEntries() {
                             if (app && !app.error) out.push(app);
                         }
                     }
-                    await delay(15);
+                    if (i + 200 < pkgs.length) await delay(0);
                 }
                 if (out.length) return out;
             }
@@ -1156,7 +1156,7 @@ async function listAppEntries() {
     for (let i = 0; i < pkgs.length; i += 200) {
         const chunkInfo = ksu.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + 200)));
         if (chunkInfo) tempCache.push(...JSON.parse(chunkInfo));
-        await delay(15);
+        if (i + 200 < pkgs.length) await delay(0);
     }
 
     // legacy fallback: pm shell resolves per-user UIDs/clones
@@ -1263,7 +1263,7 @@ function closeAppSelector(fromHistory = false) {
     if (!fromHistory && nmHistory.level >= 2) history.back();
 }
 
-function openAppSelector() {
+async function openAppSelector() {
     const modal = document.getElementById('app-selector-modal'), 
           container = document.getElementById('app-list-container'), 
           searchInput = document.getElementById('app-search-input');
@@ -1307,15 +1307,14 @@ function openAppSelector() {
     }
 
     container.replaceChildren(el('div', { class: 'loading-spinner' }, translate('loading') || 'Loading apps...'));
-    setTimeout(async () => {
-        try {
-            await ensureAppsCache();
-            renderFilteredApps('');
-            bindHandlers();
-        } catch (e) { 
-            renderTextState(container, 'error-message', `${translate('load_failed') || 'Failed'}`); 
-        }
-    }, 250);
+    await delay(0);
+    try {
+        await ensureAppsCache();
+        renderFilteredApps('');
+        bindHandlers();
+    } catch (e) { 
+        renderTextState(container, 'error-message', `${translate('load_failed') || 'Failed'}`); 
+    }
 }
 
 function renderFilteredApps(searchTerm = '') {
@@ -1368,13 +1367,6 @@ function renderNextAppBatch() {
     container.appendChild(frag);
     appListRenderIndex += batch.length;
     if (listObserver && last) listObserver.observe(last);
-
-    const nextBatch = currentlyDisplayedApps.slice(appListRenderIndex, appListRenderIndex + 25);
-    for (const app of nextBatch) {
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = `ksu://icon/${app.packageName}`;
-    }
 }
 
 async function removeExclusion(uid, name, domItem) {
