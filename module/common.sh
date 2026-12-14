@@ -4,6 +4,7 @@
 NOMOUNT_DATA="/data/adb/nomount"
 LOADER="$MODDIR/bin/nm"
 BOOT_SEMAPHORE="$NOMOUNT_DATA/.booting"
+DISABLE_REASON="$NOMOUNT_DATA/.disable_reason"
 DUMP_RULES_FLAG="$NOMOUNT_DATA/dump_rules"
 PROP_FILE="$MODDIR/module.prop"
 BASE_DESC="A metamodule that replaces OverlayFS/MagicMount with VFS path redirection."
@@ -21,6 +22,11 @@ try() {
 
 disable_module() {
     touch "$NOMOUNT_DATA/disable"
+    if [ -n "$2" ]; then
+        echo "$2" > "$DISABLE_REASON"
+    else
+        rm -f "$DISABLE_REASON"
+    fi
     sed -i "s|^description=.*|description=[$1] \\\\n$BASE_DESC|" "$PROP_FILE"
     rm -f "$BOOT_SEMAPHORE"
 }
@@ -81,7 +87,7 @@ bootloop_check() {
         prev=$(cat "$BOOT_SEMAPHORE" 2>/dev/null || echo "MISSING")
         if [ "$prev" != "$current" ]; then
             klogerr "Bootloop detected (prev=$prev current=$current)"
-            disable_module "🚨 Bootloop Prevented"
+            disable_module "🚨 Bootloop Prevented" "bootloop"
             _lock_release
             return 1
         fi
@@ -114,6 +120,22 @@ ensure_lkm_loaded() {
     klog "LKM loaded and initialized correctly."
     _lock_release
     return 0
+}
+
+preflight_or_exit() {
+    [ -d "$NOMOUNT_DATA" ] || mkdir -p "$NOMOUNT_DATA"
+
+    if [ -f "$NOMOUNT_DATA/disable" ]; then
+        klog "SKIPPED initialization, Safe mode actived"
+        exit 0
+    fi
+
+    bootloop_check || exit 1
+
+    if ! ensure_lkm_loaded; then
+        disable_module "❌ Kernel not patched or module failed to load" "lkm"
+        exit 1
+    fi
 }
 
 dump_all_rules_logcat() {

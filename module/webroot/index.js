@@ -1629,7 +1629,9 @@ function initOptionsUI() {
     const btnClearAll = document.getElementById('btn-clear-all');
 
     if (swSafe)
-        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm ${FILES.disable}`);
+        swSafe.onchange = e => exec(e.target.checked
+            ? `touch ${FILES.disable}; echo manual > ${NM_DATA}/.disable_reason`
+            : `rm -f ${FILES.disable} ${NM_DATA}/.disable_reason`);
 
     if (swDumpRules)
         swDumpRules.onchange = async e => {
