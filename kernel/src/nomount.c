@@ -2404,7 +2404,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 #define NM_LIST_SKIP_BITS 20
 #define NM_LIST_IDX_MASK ((1U << NM_LIST_SKIP_BITS) - 1U)
 
-static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avail, u32 *next_arg)
+static __always_inline __no_sanitize_undefined int nm_list_rules(struct nm_payload *payload, size_t avail, u32 *next_arg)
 {
     u32 start_bkt = payload->arg1 >> NM_LIST_SKIP_BITS;
     u32 skip = payload->arg1 & NM_LIST_IDX_MASK;
@@ -2553,7 +2553,7 @@ static __always_inline int nm_uid_del(uid_t target)
 
 /*** Payload Communication API ***/
 
-static int nm_process_payload(unsigned long user_addr, u32 size)
+static __no_sanitize_undefined int nm_process_payload(unsigned long user_addr, u32 size)
 {
     struct nm_payload *payload;
     struct page *pages_stack[16];
