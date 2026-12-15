@@ -149,7 +149,7 @@
                 <div class="segment-section-label" data-i18n="advanced">Advanced</div>
 
                 <div class="settings-segment-group">
-                     <div class="segment-card setting-item" id="setting-isolated-card" style="display: none;">
+                     <div class="segment-card setting-item driver-dependent" id="setting-isolated-card" style="display: none;">
                         <div class="setting-text">
                             <h3 data-i18n="block_isolated_uids">Block Isolated UIDs</h3>
                             <p data-i18n="block_isolated_uids_desc">Bypass redirection for Android isolated processes (UIDs 90000-99999).</p>
@@ -175,7 +175,7 @@
                         </label>
                     </div>
 
-                    <div class="segment-card setting-item">
+                    <div class="segment-card setting-item driver-dependent" id="setting-dumprule-card">
                         <div class="setting-text">
                             <h3 data-i18n="dump_rules">Dump rules</h3>
                             <p data-i18n="dump_rules_desc">Dump all rules into android log. Only enable for debugging.</p>
@@ -189,7 +189,7 @@
                     </div>
                 </div>
 
-                <div style="display: flex; gap: 8px; flex-direction: row; flex-wrap: wrap;">
+                <div class="driver-dependent" id="driver-actions" style="display: flex; gap: 8px; flex-direction: row; flex-wrap: wrap;">
                     <button class="custom-tonal-btn" id="btn-dump-now" style="flex: 1 1 100%; display: none;" data-i18n="dump_now">
                         Dump rules now
                     </button>
@@ -211,11 +211,11 @@
                 <div class="nav-icon"><md-icon>home</md-icon></div>
                 <span data-i18n="nav_home">Home</span>
             </div>
-            <div class="nav-item" data-target="view-modules">
+            <div class="nav-item driver-dependent" data-target="view-modules">
                 <div class="nav-icon"><md-icon>extension</md-icon></div>
                 <span data-i18n="nav_modules">Modules</span>
             </div>
-            <div class="nav-item" data-target="view-exclusions">
+            <div class="nav-item driver-dependent" data-target="view-exclusions">
                 <div class="nav-icon"><md-icon>shield</md-icon></div>
                 <span data-i18n="nav_exclusions">Exclusions</span>
             </div>

@@ -128,6 +128,8 @@ body.loading { opacity: 0; visibility: hidden; }
 .modal-header, .module-header, .filter-option { justify-content: space-between; }
 .root_layout { height: 100%; width: 100%; }
 
+body:not(.driver-ok) .driver-dependent { display: none !important; }
+
 .home-segment-row { grid-template-columns: 40px minmax(0, 1fr); }
 .home-status-card { grid-template-columns: 40px minmax(0, 1fr); }
 .segment-card { grid-template-columns: 48px minmax(0, 1fr); }

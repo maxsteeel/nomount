@@ -60,6 +60,7 @@ function formatNumber(value) {
 }
 
 let activeLocale = 'en', translations = {};
+let driverAvailable = false;
 
 const TPL_RE = /{{\s*([^\s}]+(?:[ \t]+[^\s}]+)*)\s*}}/g;
 const translate = (key, reps) => {
@@ -697,6 +698,7 @@ window.addEventListener('popstate', (e) => {
 });
 
 function switchToTab(target, pushToHistory = true) {
+    if (!driverAvailable && (target === 'view-modules' || target === 'view-exclusions')) target = 'view-home';
     if (currentActiveViewId === target && document.getElementById(target)?.classList.contains('active')) return;
 
     const navItems = document.querySelectorAll('.nav-item');
@@ -735,6 +737,32 @@ function switchToTab(target, pushToHistory = true) {
         else if (target === 'view-modules') loadModules();
         else if (target === 'view-exclusions') loadExclusions();
         else if (target === 'view-options') loadOptions();
+    }
+}
+
+async function detectDriver() {
+    const { errno } = await exec(`${NM_BIN} version >/dev/null 2>&1`);
+    return errno === 0;
+}
+
+function setDriverAvailable(available) {
+    driverAvailable = !!available;
+    document.body.classList.toggle('driver-ok', driverAvailable);
+    const safeModeCard = document.querySelector('#setting-safemode')?.closest('.segment-card');
+    if (safeModeCard) {
+        const r = driverAvailable ? '' : 'var(--nm-segment-outer-corner)';
+        safeModeCard.style.borderStartStartRadius = r;
+        safeModeCard.style.borderStartEndRadius = r;
+        safeModeCard.style.borderEndStartRadius = r;
+        safeModeCard.style.borderEndEndRadius = r;
+    }
+    if (!driverAvailable) {
+        const stats = getHomeElements().stats;
+        if (stats) stats.textContent = translate('status_inactive');
+        const active = document.querySelector('.view-content.active')?.id;
+        if (active === 'view-modules' || active === 'view-exclusions') switchToTab('view-home', false);
+        const fab = document.getElementById('fab-container');
+        if (fab) fab.classList.remove('visible');
     }
 }
 
@@ -817,7 +845,7 @@ async function loadHome(readModuleInfo = readModules) {
                     androidInfo: `Android ${aRel} (API ${aSdk})`,
                     driverVersion: `${dVer}`,
                     moduleVersion: `${mVer}`,
-                    active: dVer !== unk,
+                    active: !!dVer && dVer !== unk,
                     nmMode
                 };
 
@@ -837,6 +865,10 @@ async function loadHome(readModuleInfo = readModules) {
 function updateHomeStats() {
     const stats = getHomeElements().stats;
     if (!stats) return;
+    if (!driverAvailable) {
+        stats.textContent = translate('status_inactive');
+        return;
+    }
     const count = moduleInfoCache.filter(m => m.fileCount > 0).length;
     stats.textContent = count === 1 ? translate('module_injected_count') : translate('modules_injected_count', { count });
 }
@@ -1773,8 +1805,8 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
 async function refreshCurrentView() {
     const id = document.querySelector('.view-content.active')?.id;
     if (id === 'view-home') await loadHome();
-    else if (id === 'view-modules') await loadModules();
-    else if (id === 'view-exclusions') await loadExclusions();
+    else if (id === 'view-modules' && driverAvailable) await loadModules();
+    else if (id === 'view-exclusions' && driverAvailable) await loadExclusions();
     else if (id === 'view-options') await loadOptions();
 }
 
@@ -2088,20 +2120,24 @@ function initScrollListener() {
 
 // Init
 document.addEventListener('DOMContentLoaded', async () => {
+    const driverReadyPromise = detectDriver().catch(() => false);
     await setAppLocale((localStorage.getItem('nm_locale') || navigator.language || 'en').split('-')[0], false);
     applyIcons();
     initNavigation();
     initDelegationAndAttach();
     initScrollListener();
     updateTopAppBar();
+    setDriverAvailable(await driverReadyPromise);
     viewLoadState['view-home'] = true;
     loadHome(readInitialModules);
     restoreThemeFromDisk();
     document.body.classList.remove('loading');
 
     try {
-        if (!viewLoadState['view-modules']) { viewLoadState['view-modules'] = true; loadModules(readInitialModules); }
-        if (!viewLoadState['view-exclusions']) { viewLoadState['view-exclusions'] = true; loadExclusions(); }
+        if (driverAvailable) {
+            if (!viewLoadState['view-modules']) { viewLoadState['view-modules'] = true; loadModules(readInitialModules); }
+            if (!viewLoadState['view-exclusions']) { viewLoadState['view-exclusions'] = true; loadExclusions(); }
+        }
         if (!viewLoadState['view-options']) { viewLoadState['view-options'] = true; loadOptions(); }
     } catch {}
 });
