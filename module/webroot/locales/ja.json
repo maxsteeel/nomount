@@ -87,5 +87,5 @@
   "dump_now": "今すぐルールを出力",
   "dump_done": "logcat にルールを出力しました",
   "dump_failed": "ルールの出力に失敗しました",
-  "modules_external": "External"
+  "modules_external": "外部モジュール"
 }
