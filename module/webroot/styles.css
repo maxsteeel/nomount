@@ -493,12 +493,16 @@ md-icon svg { width: 1em; height: 1em; fill: currentColor; display: block; }
     position: absolute; top: calc(var(--insets-top) + 12px); inset-inline: 0; height: 48px; z-index: 10; pointer-events: none;
     transform: translate3d(0, -56px, 0); opacity: 0;
 }
-.pull-to-refresh-indicator md-icon {
+.pull-to-refresh-indicator .ptr-shape {
     background-color: var(--md-sys-color-surface-container-high);
-    color: var(--md-sys-color-primary); width: 40px; height: 40px; font-size: 24px;
+    color: var(--md-sys-color-primary); width: 40px; height: 40px;
     border-radius: 999px; box-shadow: var(--nm-elevation-2);
+    display: block; transition: transform 0.1s linear;
 }
-.pull-to-refresh-indicator.refreshing md-icon { animation: spin 1s linear infinite; }
+.pull-to-refresh-indicator.refreshing .ptr-shape { transition: none; }
+.pull-to-refresh-indicator .ptr-shape-path {
+    fill: currentColor;
+}
 #app-modal-refresh-indicator { top: 12px; }
 
 .bottom-nav {
