@@ -58,6 +58,8 @@ int main(int argc, char **argv) {
                 }
             }
             else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "json") == 0) { args.is_json = 1; }
+            else if (!strncmp(argv[i], "--mod=", 6)) { args.rule_mod = argv[i] + 6; }
+            else if (strcmp(argv[i], "--mod") == 0) { if (i + 1 < argc) args.rule_mod = argv[++i]; }
             else if (strcmp(argv[i], "--whiteout") == 0) { args.is_whiteout = 1; }
             else if (strcmp(argv[i], "--opaque") == 0) { args.is_opaque = 1; }
             else { needs_cwd = 1; argv[p_count++] = argv[i]; }
@@ -172,6 +174,31 @@ int main(int argc, char **argv) {
         case ACTION_UID_LIST: {
             struct nm_output output = { workspace->cwd, 0, STDOUT_FILENO };
             int is_uids = (args.action == ACTION_UID_LIST);
+            char mod_root[PATH_MAX];
+            size_t mod_root_len = 0;
+            if (args.rule_mod && !is_uids) {
+                char mod_path_buf[PATH_MAX];
+                const char *mp = args.rule_mod;
+                if (!strchr(mp, '/')) {
+                    if (nm_path_join(mod_path_buf, sizeof(mod_path_buf), "/data/adb/modules", mp) != 0) {
+                        print_literal("nm: invalid module name\n");
+                        exit_code = 1;
+                        goto do_exit;
+                    }
+                    mp = mod_path_buf;
+                }
+                char *rp = realpath(mp, mod_root);
+                if (!rp) {
+                    if (mp[0] != '/' || strlen(mp) >= sizeof(mod_root)) {
+                        exit_code = 1;
+                        nm_error("rule list --mod", -errno);
+                        goto do_exit;
+                    }
+                    strcpy(mod_root, mp);
+                }
+                mod_root_len = strlen(mod_root);
+                while (mod_root_len > 1 && mod_root[mod_root_len - 1] == '/') mod_root[--mod_root_len] = '\0';
+            }
             if (is_uids) args.is_json = 1;
             if (args.is_json) list_print_literal(&output, "[\n");
             int offset = 2;
@@ -204,6 +231,17 @@ int main(int argc, char **argv) {
                         int is_white_flag  = (flags & NM_FLAG_WHITEOUT);
                         int is_virtual_dir = (flags & NM_FLAG_VIRTUAL_DIR);
                         int is_opaque      = (flags & NM_FLAG_OPAQUE);
+
+                        if (mod_root_len) {
+                            int match = 0;
+                            if (rlen > 0 && !is_white_flag) {
+                                if ((size_t)rlen == mod_root_len && !memcmp(r, mod_root, rlen))
+                                    match = 1;
+                                else if ((size_t)rlen > mod_root_len && !memcmp(r, mod_root, mod_root_len) && r[mod_root_len] == '/')
+                                    match = 1;
+                            }
+                            if (!match) continue;
+                        }
 
                         if (args.is_json) {
                             list_print_literal_offset(&output, ",\n  {\n    \"virtual\": \"", offset); offset = 0;
@@ -272,7 +310,7 @@ int main(int argc, char **argv) {
                 "                                          (default: applies to all UIDs)\n"
                 "  nm rule del <virtual_path>              Delete a specific rule\n"
                 "  nm rule del [same UID options] <vpath>  Delete a rule matching the UID scope\n"
-                "  nm rule list [--json]                   List all active rules\n"
+                "  nm rule list [--json] [--mod=<id|path>] List active rules (optionally filtered by module)\n"
                 "  nm rule clear                           Clear all rules\n\n"
                 "Module Commands:\n"
                 "  nm module load <mod_path> [--targets=\"system vendor ...\"]\n"

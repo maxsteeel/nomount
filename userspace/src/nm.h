@@ -121,6 +121,7 @@ struct nm_args {
     const char *mod_path;
     const char *mod_targets;     /* space-separated, NULL = default */
     const char *mod_only;        /* comma-separated, NULL = all */
+    const char *rule_mod;        /* rule list filter: mod id or path */
 };
 
 #define NM_DEFAULT_TARGETS \
