@@ -65,14 +65,19 @@ jobs:
           ZIP_NAME="NoMount-${TAG}-release-${COUNT}.zip"
 
           SRC=""
-          for d in "${{ runner.temp }}/module-artifact"/*/; do
-            if [ -f "${d}module.prop" ]; then
-              SRC="$d"
-              break
-            fi
-          done
+          if [ -f "${{ runner.temp }}/module-artifact/module.prop" ]; then
+            SRC="${{ runner.temp }}/module-artifact/"
+          else
+            for d in "${{ runner.temp }}/module-artifact"/*/; do
+              if [ -f "${d}module.prop" ]; then
+                SRC="$d"
+                break
+              fi
+            done
+          fi
           if [ -z "$SRC" ]; then
             echo "ERROR: no directory with module.prop found in artifact" >&2
+            find "${{ runner.temp }}/module-artifact" -maxdepth 3 -name module.prop >&2 || true
             ls -la "${{ runner.temp }}/module-artifact" >&2 || true
             exit 1
           fi
