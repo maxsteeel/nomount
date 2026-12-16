@@ -11,6 +11,8 @@
     --md-sys-color-on-primary-container: #21005d;
     --md-sys-color-secondary-container: #e8def8;
     --md-sys-color-on-secondary-container: #1d192b;
+    --md-sys-color-tertiary-container: #ffd8e4;
+    --md-sys-color-on-tertiary-container: #31111d;
     --md-sys-color-surface: #fef7ff;
     --md-sys-color-background: #fef7ff;
     --md-sys-color-surface-container: #f3edf7;
@@ -47,6 +49,8 @@ html[data-scheme="dark"], html[data-scheme="amoled"] {
     --nm-nav-background: rgba(29, 27, 32, 0.80);
     --nm-scrim-mix: rgba(0, 0, 0, 0.54);
     --nm-elevation-2: 0 10px 28px rgba(0, 0, 0, 0.30);
+    --md-sys-color-tertiary-container: #633b48;
+    --md-sys-color-on-tertiary-container: #ffd8e4;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -635,6 +639,10 @@ md-icon svg { width: 1em; height: 1em; fill: currentColor; display: block; }
 .md-chip.files-chip {
     background-color: var(--md-sys-color-secondary-container);
     color: var(--md-sys-color-on-secondary-container);
+}
+.md-chip.external-chip {
+    background-color: var(--md-sys-color-tertiary-container);
+    color: var(--md-sys-color-on-tertiary-container);
 }
 .md-chip md-icon { font-size: 16px; }
 .module-divider { height: 1px; width: 100%; background-color: var(--md-sys-color-outline); opacity: 0.15; }

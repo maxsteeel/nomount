@@ -86,5 +86,6 @@
   "dump_rules_desc": "Zrzuca wszystkie reguły do dziennika android. Uruchamiaj tylko na potrzeby debugowania.",
   "dump_now": "Zrzuć reguły teraz",
   "dump_done": "Reguły zostały zrzucone do logcata",
-  "dump_failed": "Nie udało się zrzucić reguł"
+  "dump_failed": "Nie udało się zrzucić reguł",
+  "modules_external": "External"
 }

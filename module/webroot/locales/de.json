@@ -86,5 +86,6 @@
   "dump_rules_desc": "Dump all rules into android log. Only enable for debugging.",
   "dump_now": "Dump rules now",
   "dump_done": "Rules dumped to logcat",
-  "dump_failed": "Failed to dump rules"
+  "dump_failed": "Failed to dump rules",
+  "modules_external": "External"
 }

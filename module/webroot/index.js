@@ -335,6 +335,8 @@ const _PALETTE_ROLES = {
         onPrimaryContainer:     ['primary', 10, 0.80],
         secondaryContainer:     ['secondary', 30, 0.75],
         onSecondaryContainer:   ['secondary', 100, 0.90],
+        tertiaryContainer:      ['tertiary', 35, 0.80],
+        onTertiaryContainer:    ['tertiary', 100, 0.90],
         surface:                ['neutral', 96, 0.60],
         background:             ['neutral', 98, 0.60],
         surfaceContainer:       ['neutral', 94, 0.85],
@@ -356,6 +358,9 @@ const _PALETTE_ROLES = {
 
         secondaryContainer:     ['secondary', 24, 0.50],
         onSecondaryContainer:   ['secondary', 80, 0.30],
+
+        tertiaryContainer:      ['tertiary', 25, 0.60],
+        onTertiaryContainer:    ['tertiary', 80, 0.30],
 
         surface:                ['neutral', 10, 0.60],
         background:             ['neutral', 6, 0.90],
@@ -384,6 +389,7 @@ _PALETTE_ROLES.amoled = Object.assign({}, _PALETTE_ROLES.dark, {
 const _PALETTE_HUES = {
     primary:        0,
     secondary:     -4,
+    tertiary:        10,
     neutral:        8,
     neutralVariant: 8,
     error:          4,
@@ -903,6 +909,8 @@ function applyHomeData(data) {
 let currentRenderId = 0;
 let moduleInfoCache = [];
 
+const externalSnapshots = new Map();
+
 async function readModules(onlyMods = null) {
     const filter = onlyMods && onlyMods.length ? ` --only=${shellQuote(onlyMods.join(','))}` : '';
     const { errno, stdout, stderr } = await exec(`${NM_BIN} module list --json${filter}`);
@@ -911,13 +919,16 @@ async function readModules(onlyMods = null) {
     const data = JSON.parse(stdout);
     const modules = [];
     for (const m of data.mods) {
-        if (!m.hasInjectable) continue;
+        const external = !m.hasInjectable && (m.fileCount > 0 || externalSnapshots.has(m.modId));
+        if (!m.hasInjectable && !external) continue;
         modules.push({
             modId: m.modId,
             realName: m.realName,
             disable: m.disable,
             skipMount: m.skipMount,
             fileCount: m.fileCount,
+            hasInjectable: !!m.hasInjectable,
+            external,
         });
     }
 
@@ -930,7 +941,7 @@ async function readModules(onlyMods = null) {
     return modules;
 }
 
-function buildModuleCard({ modId, realName, disable, skipMount, fileCount, statusKey }) {
+function buildModuleCard({ modId, realName, disable, skipMount, fileCount, statusKey, external }) {
     const isLoaded = fileCount > 0;
     const syringeIcon = el('md-icon', { dataset: { icon: 'syringe' } });
     syringeIcon.innerHTML = SYRINGE_SVG;
@@ -939,16 +950,17 @@ function buildModuleCard({ modId, realName, disable, skipMount, fileCount, statu
         el('span', { class: 'files-count-text' }, fileCount > 0 ? translate('modules_injected_files', { count: fileCount }) : '')
     );
 
-    return el('div', { class: 'card module-card', dataset: { moduleId: modId } },
+    return el('div', { class: 'card module-card', dataset: { moduleId: modId, external: external ? '1' : '' } },
         el('div', { class: 'module-header' },
             el('div', { class: 'module-info' },
                 el('h3', {}, realName || modId),
                 el('div', { class: 'module-chips' },
                     el('span', { class: `status-chip md-chip status-${statusKey.replace('status_', '')}` }, translate(statusKey)),
+                    external ? el('span', { class: 'md-chip external-chip' }, translate('modules_external')) : null,
                     filesChip
                 )
             ),
-            el('label', { class: 'custom-switch' },
+            external ? null : el('label', { class: 'custom-switch' },
                 el('input', { type: 'checkbox', class: 'switch-input', 'aria-label': 'Toggle module', checked: !disable }),
                 el('span', { class: 'switch-track' },
                     el('span', { class: 'switch-thumb' })
@@ -957,7 +969,7 @@ function buildModuleCard({ modId, realName, disable, skipMount, fileCount, statu
         ),
         el('div', { class: 'module-divider' }),
         el('div', { class: 'module-extension' },
-            el('button', { class: `btn-skip-action ${skipMount ? 'unskip' : ''}` },
+            external ? null : el('button', { class: `btn-skip-action ${skipMount ? 'unskip' : ''}` },
                 el('span', {}, translate(skipMount ? 'modules_unskip' : 'modules_skip'))
             ),
             el('button', { class: `btn-hot-action ${isLoaded ? 'unload' : ''}` },
@@ -994,6 +1006,62 @@ async function loadModules(readModuleInfo = readModules) {
 let initialModulesPromise;
 const readInitialModules = () => initialModulesPromise ||= readModules().catch(e => { initialModulesPromise = null; throw e; });
 readInitialModules();
+
+function ruleUidArgs(r) {
+    const a = [];
+    if (r.default) {
+        a.push('--uid-range', '0-0');
+    } else if (r.uid !== undefined && r.uid_end !== undefined) {
+        if (r.uid === r.uid_end) a.push('--uid', String(r.uid));
+        else a.push('--uid-range', `${r.uid}-${r.uid_end}`);
+    } else if (r.uid !== undefined) {
+        a.push('--uid', String(r.uid));
+    }
+    if (r.deny_start !== undefined && r.deny_end !== undefined) {
+        a.push('--uid-excluded', `${r.deny_start}-${r.deny_end}`);
+    }
+    return a;
+}
+
+function ruleAddCmd(r) {
+    const a = [];
+    if (r.whiteout) a.push('--whiteout');
+    if (r.opaque) a.push('--opaque');
+    a.push(...ruleUidArgs(r));
+    a.push(shellQuote(r.virtual));
+    if (!r.whiteout && r.real) a.push(shellQuote(r.real));
+    return `${NM_BIN} rule add ${a.join(' ')}`;
+}
+
+function ruleDelCmd(r) {
+    const a = [...ruleUidArgs(r), shellQuote(r.virtual)];
+    return `${NM_BIN} rule del ${a.join(' ')}`;
+}
+
+async function getExternalRules(modId) {
+    const { errno, stdout, stderr } = await exec(`${NM_BIN} rule list --json --mod=${shellQuote(modId)}`);
+    if (errno) throw new Error(stderr || 'Failed to read module rules');
+    return JSON.parse(stdout);
+}
+
+async function unloadExternalModule(modId) {
+    const rules = await getExternalRules(modId);
+    if (!rules.length) throw new Error('No active rules found for this module');
+    externalSnapshots.set(modId, rules);
+    for (const r of rules) {
+        const { errno, stderr } = await exec(ruleDelCmd(r));
+        if (errno) throw new Error(stderr || `Failed to remove rule: ${r.virtual}`);
+    }
+}
+
+async function loadExternalModule(modId) {
+    const rules = externalSnapshots.get(modId);
+    if (!rules || !rules.length) throw new Error('No saved rules for this module (reload lost the snapshot)');
+    for (const r of rules) {
+        const { errno, stderr } = await exec(ruleAddCmd(r));
+        if (errno) throw new Error(stderr || `Failed to add rule: ${r.virtual}`);
+    }
+}
 
 async function loadModule(modId) {
     const modPath = `${MOD_DIR}/${modId}`;
@@ -1921,13 +1989,18 @@ function initDelegationAndAttach() {
             hotBtn.disabled = true;
             const card = hotBtn.closest('.module-card');
             const modId = card.dataset.moduleId;
+            const isExternal = card.dataset.external === '1';
             const isLoaded = hotBtn.classList.contains('unload');
             const btnSpan = hotBtn.querySelector('span');
             const originalText = btnSpan.textContent;
             btnSpan.textContent = translate('loading') || '...';
 
             try {
-                isLoaded ? await unloadModule(modId) : await loadModule(modId);
+                if (isExternal) {
+                    isLoaded ? await unloadExternalModule(modId) : await loadExternalModule(modId);
+                } else {
+                    isLoaded ? await unloadModule(modId) : await loadModule(modId);
+                }
                 await updateModuleCardDOM(card, modId);
             }
             catch (err) {
