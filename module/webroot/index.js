@@ -1365,10 +1365,15 @@ function renderAppsIfOpen() {
 function closeAppSelector(fromHistory = false) {
     const modal = document.getElementById('app-selector-modal');
     const content = modal?.querySelector('.modal-content');
+    if (modal) modal.style.removeProperty('pointer-events');
     modal?.classList.remove('active');
-    content?.classList.remove('viewport-locked');
-    content?.style.removeProperty('--app-selector-top');
-    content?.style.removeProperty('--app-selector-height');
+    if (content) {
+        content.classList.remove('viewport-locked');
+        content.style.removeProperty('--app-selector-top');
+        content.style.removeProperty('--app-selector-height');
+        content.style.removeProperty('transform');
+        content.style.removeProperty('transition');
+    }
     if (listObserver) listObserver.disconnect();
     if (!fromHistory && nmHistory.level >= 2) history.back();
 }
@@ -1382,6 +1387,9 @@ async function openAppSelector() {
     if (!modal) return;
 
     const content = modal.querySelector('.modal-content');
+    modal.style.removeProperty('pointer-events');
+    content.style.removeProperty('transform');
+    content.style.removeProperty('transition');
     const viewportHeight = document.documentElement.clientHeight;
     content.style.setProperty('--app-selector-top', `${Math.round(viewportHeight * 0.1)}px`);
     content.style.setProperty('--app-selector-height', `${Math.round(viewportHeight * 0.9)}px`);
@@ -1391,6 +1399,8 @@ async function openAppSelector() {
     if (nmHistory.level < 2) nmPush({ level: 2 });
     if (listObserver) listObserver.disconnect();
     document.getElementById('filter-menu').classList.remove('active'); 
+    const btnFilter = document.getElementById('btn-filter-toggle');
+    if (btnFilter) { btnFilter.classList.remove('active'); btnFilter.setAttribute('aria-pressed', 'false'); }
     searchInput.value = '';
     if (sysSwitch) sysSwitch.checked = showSystemApps;
 
@@ -1401,12 +1411,51 @@ async function openAppSelector() {
     const bindHandlers = () => {
         if (modal.dataset.handlersBound) return;
         searchInput.oninput = (e) => filterAndRender(e.target.value);
-        document.getElementById('btn-filter-toggle').onclick = () => document.getElementById('filter-menu').classList.toggle('active');
+        const btnFilter = document.getElementById('btn-filter-toggle');
+        btnFilter.onclick = () => {
+            const on = document.getElementById('filter-menu').classList.toggle('active');
+            btnFilter.classList.toggle('active', on);
+            btnFilter.setAttribute('aria-pressed', on ? 'true' : 'false');
+        };
         if (sysSwitch) sysSwitch.onchange = (e) => { 
             showSystemApps = e.target.checked;
             localStorage.setItem('nm_show_system_apps', showSystemApps);
             filterAndRender(searchInput.value);
         };
+
+        const header = modal.querySelector('.modal-header');
+        let startY = 0, dy = 0, dragging = false;
+        header.onpointerdown = (e) => {
+            if (e.target.closest('#btn-close-modal')) return;
+            startY = e.clientY; dy = 0; dragging = true;
+            content.style.transition = 'none';
+            header.setPointerCapture?.(e.pointerId);
+        };
+        header.onpointermove = (e) => {
+            if (!dragging) return;
+            dy = Math.max(0, e.clientY - startY);
+            content.style.transform = `translate3d(0, ${dy}px, 0)`;
+        };
+        const endDrag = () => {
+            if (!dragging) return;
+            dragging = false;
+            if (dy > 120) {
+                modal.style.pointerEvents = 'none';
+                content.style.transition = 'transform 200ms cubic-bezier(0.2, 0, 0, 1)';
+                content.style.transform = `translate3d(0, ${window.innerHeight}px, 0)`;
+                setTimeout(() => {
+                    if (modal.style.pointerEvents === 'none') closeAppSelector();
+                }, 180);
+            } else {
+                content.style.transition = 'transform 200ms cubic-bezier(0.2, 0, 0, 1)';
+                content.style.transform = '';
+                setTimeout(() => { if (content) content.style.removeProperty('transition'); }, 210);
+            }
+            dy = 0;
+        };
+        header.onpointerup = endDrag;
+        header.onpointercancel = endDrag;
+
         modal.dataset.handlersBound = '1';
     };
 
@@ -1524,7 +1573,9 @@ async function addExclusion(uid, label, pkg) {
 // Options
 const setDumpNowVisible = on => {
     const btn = document.getElementById('btn-dump-now');
-    if (btn) btn.style.display = on ? '' : 'none';
+    if (!btn) return;
+    btn.classList.toggle('is-visible', !!on);
+    btn.setAttribute('aria-hidden', on ? 'false' : 'true');
 };
 
 let optionsInitialized = false;
