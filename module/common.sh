@@ -65,6 +65,26 @@ _lock_acquire() {
 
 _lock_release() { exec 9>&-; }
 
+BOOTLOOP_MAX=3
+
+is_charging_boot() {
+    local cmdline reason
+    cmdline=$(cat /proc/cmdline 2>/dev/null)
+    case " $cmdline " in
+        *androidboot.mode=charger*|*androidboot.boot_reason=*charger*|*androidboot.bootreason=*charger*)
+            return 0 ;;
+    esac
+    for reason in \
+        "$(getprop ro.bootmode 2>/dev/null)" \
+        "$(getprop ro.boot.mode 2>/dev/null)" \
+        "$(getprop sys.boot.reason 2>/dev/null)"; do
+        case "$reason" in
+            *charger*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 bootloop_check() {
     if ! _lock_acquire "$NOMOUNT_DATA/.boot.flock" 15; then
         klogerr "failed to acquire boot lock"
@@ -76,24 +96,44 @@ bootloop_check() {
         return 1
     fi
 
-    local current prev
+    if is_charging_boot; then
+        klog "charging boot detected, skipping bootloop marker"
+        _lock_release
+        return 0
+    fi
+
+    local current prev count
     current=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     if [ -z "$current" ]; then
         current=$(grep '^btime ' /proc/stat 2>/dev/null | cut -d' ' -f2)
         current="fallback-${current:-unknown}"
     fi
 
+    count=0
     if [ -f "$BOOT_SEMAPHORE" ] && [ -s "$BOOT_SEMAPHORE" ]; then
-        prev=$(cat "$BOOT_SEMAPHORE" 2>/dev/null || echo "MISSING")
+        prev=$(sed -n '1p' "$BOOT_SEMAPHORE" 2>/dev/null)
+        [ -n "$prev" ] || prev="MISSING"
+        count=$(sed -n '2p' "$BOOT_SEMAPHORE" 2>/dev/null)
+        case "$count" in
+            ''|*[!0-9]*) count=1 ;; # legacy marker: one unclean boot already happened
+        esac
         if [ "$prev" != "$current" ]; then
-            klogerr "Bootloop detected (prev=$prev current=$current)"
-            disable_module "🚨 Bootloop Prevented" "bootloop"
+            count=$((count + 1))
+            if [ "$count" -ge "$BOOTLOOP_MAX" ]; then
+                klogerr "Bootloop detected (prev=$prev current=$current count=$count/$BOOTLOOP_MAX)"
+                disable_module "🚨 Bootloop Prevented" "bootloop"
+                _lock_release
+                return 1
+            fi
+            klogwarn "Unclean boot detected (prev=$prev current=$current count=$count/$BOOTLOOP_MAX), allowing boot"
+            printf '%s\n%s\n' "$current" "$count" > "$BOOT_SEMAPHORE"
             _lock_release
-            return 1
+            return 0
         fi
+        # same boot id: keep marker as-is
     else
         klog "NoMount module boot log started"
-        echo "$current" > "$BOOT_SEMAPHORE"
+        printf '%s\n%s\n' "$current" "0" > "$BOOT_SEMAPHORE"
     fi
 
     _lock_release
