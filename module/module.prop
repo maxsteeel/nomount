@@ -1,8 +1,8 @@
 id=nomount
 metamodule=true
 name=NoMount
-version=v2.3.1
+version=v2.4.0
 versionCode=
 author=maxsteeel
-description=A metamodule that replaces OverlayFS/MagicMount with VFS path redirection.
+description=A kernel-level VFS path redirection metamodule for KernelSU and APatch.
 updateJson=https://raw.githubusercontent.com/maxsteeel/nomount/master/update.json

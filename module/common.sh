@@ -7,7 +7,7 @@ BOOT_SEMAPHORE="$NOMOUNT_DATA/.booting"
 DISABLE_REASON="$NOMOUNT_DATA/.disable_reason"
 DUMP_RULES_FLAG="$NOMOUNT_DATA/dump_rules"
 PROP_FILE="$MODDIR/module.prop"
-BASE_DESC="A metamodule that replaces OverlayFS/MagicMount with VFS path redirection."
+BASE_DESC="A kernel-level VFS path redirection metamodule for KernelSU and APatch."
 
 klog()      { echo "<6>nomount: $*" > /dev/kmsg; }
 klogwarn()  { echo "<4>nomount: $*" > /dev/kmsg; }
