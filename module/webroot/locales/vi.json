@@ -87,5 +87,5 @@
   "dump_now": "Xuất các quy tắc ngay",
   "dump_done": "Đã xuất các quy tắc vào logcat",
   "dump_failed": "Xuất quy tắc thất bại",
-  "modules_external": "External"
+  "modules_external": "Nguồn ngoài"
 }
