@@ -376,6 +376,11 @@ struct nm_del_hdr {
     hlist_for_each_entry(dentry, &(inode)->i_dentry, d_u.d_alias)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0)
+#define file_write_and_wait_range(file, lstart, lend) \
+	filemap_write_and_wait_range((file)->f_mapping, (lstart), (lend))
+#endif
+
 #ifndef __no_sanitize_undefined
 # define __no_sanitize_undefined
 #endif
