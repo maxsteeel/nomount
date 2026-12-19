@@ -529,7 +529,7 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
 #endif
-        || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
+        || m == RAMFS_MAGIC;
 }
 
 static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
