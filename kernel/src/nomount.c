@@ -917,6 +917,18 @@ static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
         if (ret >= 0) file->f_pos = real_file->f_pos;
         return ret;
     }
+    if (whence == SEEK_DATA || whence == SEEK_HOLE) {
+        struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+        if (info && info->r_path.dentry) {
+            struct file *tmp = dentry_open(&info->r_path, (file->f_flags & ~O_ACCMODE) | O_LARGEFILE, file->f_cred);
+            loff_t ret;
+            if (IS_ERR(tmp)) return PTR_ERR(tmp);
+            ret = vfs_llseek(tmp, offset, whence);
+            if (ret >= 0) file->f_pos = ret;
+            fput(tmp);
+            return ret;
+        }
+    }
     return generic_file_llseek(file, offset, whence);
 }
 
@@ -967,14 +979,16 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
 
     switch (cmd) {
     case FIONREAD: {
-        loff_t avail = i_size_read(inode) - filp->f_pos;
+        struct inode *r_inode = info ? info->r_inode : NULL;
+        loff_t avail = i_size_read(r_inode ? r_inode : inode) - filp->f_pos;
         if (avail < 0) avail = 0;
         int bytes = (avail > INT_MAX) ? INT_MAX : (int)avail;
         return put_user(bytes, (int __user *)arg);
     }
 
     case FIOQSIZE: {
-        loff_t res = ((loff_t)inode->i_blocks << 9) + inode->i_bytes;
+        struct inode *r_inode = info ? info->r_inode : NULL;
+        loff_t res = ((loff_t)(r_inode ? r_inode->i_blocks : inode->i_blocks) << 9) + (r_inode ? r_inode->i_bytes : inode->i_bytes);
         return copy_to_user((void __user *)arg, &res, sizeof(res)) ? -EFAULT : 0;
     }
 
