@@ -155,7 +155,13 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     if (r_inode) {
         inode->i_mode = nm_visible_mode(r_inode->i_mode);
         inode->i_size = i_size_read(r_inode);
-        inode->i_blocks = r_inode->i_blocks;
+        {
+            blkcnt_t blocks;
+            spin_lock(&r_inode->i_lock);
+            blocks = r_inode->i_blocks;
+            spin_unlock(&r_inode->i_lock);
+            inode->i_blocks = blocks;
+        }
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
         inode->i_rdev = r_inode->i_rdev;
@@ -909,24 +915,56 @@ static int nm_release(struct inode *inode, struct file *file)
     return nm_release_real_file(file);
 }
 
+static void nm_sync_inode_blocks(struct inode *inode, struct inode *r_inode)
+{
+    blkcnt_t blocks;
+    unsigned short bytes;
+
+    spin_lock(&r_inode->i_lock);
+    blocks = r_inode->i_blocks;
+    bytes = r_inode->i_bytes;
+    spin_unlock(&r_inode->i_lock);
+    spin_lock(&inode->i_lock);
+    inode->i_blocks = blocks;
+    inode->i_bytes = bytes;
+    spin_unlock(&inode->i_lock);
+}
+
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
     if (real_file) {
-        loff_t ret = vfs_llseek(real_file, offset, whence);
-        if (ret >= 0) file->f_pos = real_file->f_pos;
+        loff_t ret;
+        real_file->f_pos = file->f_pos;
+        ret = vfs_llseek(real_file, offset, whence);
+        if (ret >= 0) {
+            file->f_pos = real_file->f_pos;
+            nm_sync_inode_size(file_inode(file), file_inode(real_file));
+            nm_sync_inode_blocks(file_inode(file), file_inode(real_file));
+        }
         return ret;
+    }
+    {
+        struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+        if (info && info->r_inode) {
+            struct inode *inode = file_inode(file);
+            nm_sync_inode_size(inode, info->r_inode);
+            nm_sync_inode_blocks(inode, info->r_inode);
+        }
     }
     if (whence == SEEK_DATA || whence == SEEK_HOLE) {
         struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
         if (info && info->r_path.dentry) {
             struct file *tmp = dentry_open(&info->r_path, (file->f_flags & ~O_ACCMODE) | O_LARGEFILE, file->f_cred);
-            loff_t ret;
-            if (IS_ERR(tmp)) return PTR_ERR(tmp);
-            ret = vfs_llseek(tmp, offset, whence);
-            if (ret >= 0) file->f_pos = ret;
-            fput(tmp);
-            return ret;
+            if (!IS_ERR(tmp)) {
+                loff_t ret = vfs_llseek(tmp, offset, whence);
+                if (ret >= 0 || (ret != -ESPIPE && ret != -EOPNOTSUPP)) {
+                    if (ret >= 0) file->f_pos = ret;
+                    fput(tmp);
+                    return ret;
+                }
+                fput(tmp);
+            }
         }
     }
     return generic_file_llseek(file, offset, whence);
@@ -988,7 +1026,16 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
 
     case FIOQSIZE: {
         struct inode *r_inode = info ? info->r_inode : NULL;
-        loff_t res = ((loff_t)(r_inode ? r_inode->i_blocks : inode->i_blocks) << 9) + (r_inode ? r_inode->i_bytes : inode->i_bytes);
+        struct inode *src = r_inode ? r_inode : inode;
+        blkcnt_t blocks;
+        unsigned short bytes;
+        loff_t res;
+
+        spin_lock(&src->i_lock);
+        blocks = src->i_blocks;
+        bytes = src->i_bytes;
+        spin_unlock(&src->i_lock);
+        res = ((loff_t)blocks << 9) + bytes;
         return copy_to_user((void __user *)arg, &res, sizeof(res)) ? -EFAULT : 0;
     }
 
