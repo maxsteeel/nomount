@@ -44,6 +44,9 @@
 #define NM_NODE_NATIVE_FILE (1 << 0)
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
 #define NM_NODE_HAS_OPAQUE (1 << 2)
+#define NM_NODE_STOCK_EXISTS (1 << 3)
+#define NM_NODE_STOCK_ABSENT (1 << 4)
+#define NM_NODE_STOCK_SAME_TYPE (1 << 5)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -137,12 +140,14 @@ struct nm_node {
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
+    unsigned long stock_ino;
     int readdir_count;
     u32 path_hash;
     u16 path_len;
     u16 name_len;
     u16 name_hash;
     u8 flags;
+    u8 stock_dtype;
     int needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
