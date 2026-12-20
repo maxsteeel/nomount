@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <asm/ioctls.h>
+#include <linux/security.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -147,6 +148,22 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
     return true;
 }
 
+static void nm_init_inode_secctx(struct inode *inode, struct inode *r_inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+	struct lsm_context cp = { };
+	if (security_inode_getsecctx(r_inode, &cp) || !cp.context) return;
+	(void)security_inode_notifysecctx(inode, cp.context, cp.len);
+	security_release_secctx(&cp);
+#else
+	void *ctx = NULL;
+	u32 ctxlen = 0;
+	if (security_inode_getsecctx(r_inode, &ctx, &ctxlen) || !ctx) return;
+	(void)security_inode_notifysecctx(inode, ctx, ctxlen);
+	security_release_secctx(ctx, ctxlen);
+#endif
+}
+
 /** Inode initialization **/
 static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *info, unsigned long v_ino)
 {
@@ -172,6 +189,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
 #endif
         inode->i_flags |= (r_inode->i_flags & (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY));
         info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);
+        nm_init_inode_secctx(inode, r_inode);
     } else {
         info->direct_ok = false;
         inode->i_mode = (S_IFDIR | 0755);
