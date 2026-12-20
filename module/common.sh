@@ -172,6 +172,15 @@ preflight_or_exit() {
 
     bootloop_check || exit 1
 
+    local prop_ver boot_id logged
+    prop_ver=$(sed -n 's/^version=//p' "$PROP_FILE" 2>/dev/null | head -n 1)
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    logged=$(cat "$NOMOUNT_DATA/.version_logged" 2>/dev/null)
+    if [ "$logged" != "$boot_id" ]; then
+        klog "module version ${prop_ver:-unknown}"
+        [ -n "$boot_id" ] && printf '%s\n' "$boot_id" > "$NOMOUNT_DATA/.version_logged"
+    fi
+
     if ! ensure_lkm_loaded; then
         disable_module "❌ Kernel not patched or module failed to load" "lkm"
         exit 1

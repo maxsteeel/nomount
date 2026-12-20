@@ -2768,7 +2768,7 @@ static int __init nomount_init(void)
         kobject_del(&THIS_MODULE->mkobj.kobj);
 #endif
         get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
-        nm_info("Loaded successfully\n");
+        nm_info("Loaded successfully, version %s\n", NOMOUNT_VERSION);
     }
     return 0;
 }
