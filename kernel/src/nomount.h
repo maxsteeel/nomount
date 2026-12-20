@@ -558,6 +558,15 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
     return false;
 }
 
+static inline bool nm_is_immutable_fs(struct super_block *sb)
+{
+    unsigned long m = sb->s_magic;
+    return m == SQUASHFS_MAGIC
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+        || m == EROFS_SUPER_MAGIC_V1
+#endif
+        ;
+}
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
 {

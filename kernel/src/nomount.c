@@ -650,7 +650,12 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     if (no_proxy) {
         loff_t prev_pos = ctx->pos;
         res = nm_call_iterate(real_file, ctx, fop);
-        if (res < 0 || ctx->pos != prev_pos) return res;
+        if (res < 0) return res;
+        if (nm_is_immutable_fs(file_inode(real_file)->i_sb)) {
+            if (ctx->pos < i_size_read(file_inode(real_file))) return res;
+        } else if (ctx->pos != prev_pos) {
+            return res;
+        }
         ctx->pos = nm_pack_pos(0, 0);
         goto emit_virtual;
     }
