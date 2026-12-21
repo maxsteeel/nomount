@@ -522,7 +522,7 @@ struct nm_proxy_ctx {
     struct dir_context *orig_ctx;
     struct nm_node *dir_node;
     uid_t fsuid;
-    bool emitted;
+    bool stopped;
     bool native_view;
 };
 
@@ -551,7 +551,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     orig_ctx->pos = proxy->ctx.pos;
     ret = orig_ctx->actor(orig_ctx, name, namelen, offset, ino, d_type);
     proxy->ctx.pos = orig_ctx->pos;
-    proxy->emitted = true;
+    proxy->stopped = ret != NM_ACTOR_CONTINUE;
 
     return ret;
 }
@@ -682,9 +682,15 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
         .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view,
     };
+    loff_t prev_pos = ctx->pos;
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
-    if (res < 0 || proxy_ctx.emitted) return res;
+    if (res < 0 || proxy_ctx.stopped) return res;
+    if (nm_is_immutable_fs(file_inode(real_file)->i_sb)) {
+        if (ctx->pos < i_size_read(file_inode(real_file))) return res;
+    } else if (ctx->pos != prev_pos) {
+        return res;
+    }
     ctx->pos = nm_pack_pos(0, 0);
 
 emit_virtual:
@@ -728,6 +734,15 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         return res;
     }
     return ERR_PTR(-EOPNOTSUPP);
+}
+
+static loff_t nm_hijacked_dir_llseek(struct file *file, loff_t offset, int whence)
+{
+    if (whence == SEEK_CUR && !offset && nm_is_virtual_pos(file->f_pos))
+        return file->f_pos;
+    if (whence == SEEK_SET && nm_is_virtual_pos(offset))
+        return default_llseek(file, offset, whence);
+    return nm_get_nm_fop(file->f_op)->orig_fop->llseek(file, offset, whence);
 }
 
 static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
@@ -1548,6 +1563,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
     if (fop) {
         ops->fake_fop = *fop;
         ops->fake_fop.owner = THIS_MODULE;
+        if (iterate && fop->llseek) ops->fake_fop.llseek = nm_hijacked_dir_llseek;
         if (fop->iterate_shared) ops->fake_fop.iterate_shared = nm_hijacked_iterate_dir;
 #if defined(NM_HAS_ITERATE)
         if (fop->iterate) ops->fake_fop.iterate = nm_hijacked_iterate_dir;
