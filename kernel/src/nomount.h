@@ -404,8 +404,17 @@ struct nm_del_hdr {
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
     loff_t size = i_size_read(r_inode);
-    if (unlikely(i_size_read(v_inode) != size))
+    if (likely(i_size_read(v_inode) == size))
+        return;
+#if BITS_PER_LONG == 32 && defined(CONFIG_SMP)
+    spin_lock(&v_inode->i_lock);
+    size = i_size_read(r_inode);
+#endif
+    if (i_size_read(v_inode) != size)
         i_size_write(v_inode, size);
+#if BITS_PER_LONG == 32 && defined(CONFIG_SMP)
+    spin_unlock(&v_inode->i_lock);
+#endif
 }
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)

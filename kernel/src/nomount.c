@@ -949,12 +949,32 @@ static int nm_release(struct inode *inode, struct file *file)
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
+
     if (real_file) {
-        loff_t ret = vfs_llseek(real_file, offset, whence);
-        if (ret >= 0) file->f_pos = real_file->f_pos;
+        loff_t ret;
+        real_file->f_pos = file->f_pos;
+        ret = vfs_llseek(real_file, offset, whence);
+        if (likely(ret >= 0)) {
+            file->f_pos = real_file->f_pos;
+            if (whence == SEEK_END || whence == SEEK_DATA || whence == SEEK_HOLE)
+                nm_sync_inode_size(file_inode(file), file_inode(real_file));
+        }
         return ret;
     }
-    return generic_file_llseek(file, offset, whence);
+
+    if (whence != SEEK_END && whence != SEEK_DATA && whence != SEEK_HOLE)
+        return generic_file_llseek(file, offset, whence);
+
+    {
+        loff_t ret = generic_file_llseek(file, offset, whence);
+        if (ret >= 0) {
+            struct inode *inode = file_inode(file);
+            struct nm_inode_info *info = READ_ONCE(inode->i_private);
+            struct inode *r_inode = info ? READ_ONCE(info->r_inode) : NULL;
+            if (r_inode) nm_sync_inode_size(inode, r_inode);
+        }
+        return ret;
+    }
 }
 
 static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
@@ -1179,7 +1199,7 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     inode_unlock(r_inode);
 
     if (likely(!err)) {
-        if (attr->ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
+        if (attr->ia_valid & ATTR_SIZE) nm_sync_inode_size(v_inode, r_inode);
         if (attr->ia_valid & ATTR_MODE) v_inode->i_mode = nm_visible_mode(r_inode->i_mode);
         if (attr->ia_valid & ATTR_UID)  v_inode->i_uid = r_inode->i_uid;
         if (attr->ia_valid & ATTR_GID)  v_inode->i_gid = r_inode->i_gid;
