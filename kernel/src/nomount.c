@@ -529,6 +529,8 @@ struct nm_proxy_ctx {
 static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
 {
     struct inode *i = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
+    if (rule->flags & NM_FLAG_WHITEOUT)
+        return !(node->flags & NM_NODE_STOCK_ABSENT);
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->flags || !i || !S_ISREG(i->i_mode);
 }
 
@@ -1779,7 +1781,10 @@ static inline bool nm_node_needs_proxy(struct nm_node *node, struct nm_rule_arra
              node->v_ino == node->stock_ino);
     for (int i = 0; i < rules->count; i++) {
         struct nm_rule *r = &rules->rules[i];
-        if (r->flags & NM_FLAG_WHITEOUT) return true;
+        if (r->flags & NM_FLAG_WHITEOUT) {
+            if (!(node->flags & NM_NODE_STOCK_ABSENT)) return true;
+            continue;
+        }
         if ((r->flags & NM_FLAG_IS_DIR) && !known) return true;
         if (r->r_path.dentry) {
             struct inode *inode = d_backing_inode(r->r_path.dentry);
@@ -2179,10 +2184,12 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     }
     if (!record && !nativable) return;
     if (record && rules) {
-        bool emitting = false;
-        for (int i = 0; i < rules->count; i++)
-            if (!(rules->rules[i].flags & NM_FLAG_WHITEOUT)) { emitting = true; break; }
-        if (!emitting) return;
+        bool emitting = false, has_whiteout = false;
+        for (int i = 0; i < rules->count; i++) {
+            if (rules->rules[i].flags & NM_FLAG_WHITEOUT) has_whiteout = true;
+            else emitting = true;
+        }
+        if (!emitting && !has_whiteout) return;
     }
 
     struct path path;
