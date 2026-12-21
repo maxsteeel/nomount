@@ -949,9 +949,9 @@ static int nm_release(struct inode *inode, struct file *file)
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
+	loff_t ret;
 
     if (real_file) {
-        loff_t ret;
         real_file->f_pos = file->f_pos;
         ret = vfs_llseek(real_file, offset, whence);
         if (likely(ret >= 0)) {
@@ -962,19 +962,14 @@ static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
         return ret;
     }
 
-    if (whence != SEEK_END && whence != SEEK_DATA && whence != SEEK_HOLE)
-        return generic_file_llseek(file, offset, whence);
-
-    {
-        loff_t ret = generic_file_llseek(file, offset, whence);
-        if (ret >= 0) {
-            struct inode *inode = file_inode(file);
-            struct nm_inode_info *info = READ_ONCE(inode->i_private);
-            struct inode *r_inode = info ? READ_ONCE(info->r_inode) : NULL;
-            if (r_inode) nm_sync_inode_size(inode, r_inode);
-        }
-        return ret;
+	ret = generic_file_llseek(file, offset, whence);
+    if (ret >= 0 && (whence == SEEK_END || whence == SEEK_DATA || whence == SEEK_HOLE)) {
+        struct inode *inode = file_inode(file);
+        struct nm_inode_info *info = READ_ONCE(inode->i_private);
+        struct inode *r_inode = info ? READ_ONCE(info->r_inode) : NULL;
+        if (r_inode) nm_sync_inode_size(inode, r_inode);
     }
+    return ret;
 }
 
 static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
