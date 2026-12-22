@@ -488,7 +488,8 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
     if (rule_info->r_path.dentry && !rule_info->backing_child) {
         int err = nm_rebind_path(rule_info);
-        if (err) goto negative_dentry;
+        if (err == -ENOENT) goto negative_dentry;
+        if (err) { res = ERR_PTR(err); goto out; }
     }
 
     inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
