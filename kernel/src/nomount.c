@@ -557,7 +557,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     orig_ctx->pos = proxy->ctx.pos;
     ret = orig_ctx->actor(orig_ctx, name, namelen, offset, ino, d_type);
     proxy->ctx.pos = orig_ctx->pos;
-    proxy->stopped = ret != NM_ACTOR_CONTINUE;
+    if (unlikely(ret != NM_ACTOR_CONTINUE)) proxy->stopped = true;
 
     return ret;
 }
@@ -613,12 +613,13 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
         rcu_read_lock();
         struct nm_child_array *array = rcu_dereference(dir_node->children);
         if (array && id < (u32)array->count) {
-            struct nm_node *node = nm_entries(array)[id].node;
+            struct nm_child *entries = nm_entries(array);
+            struct nm_node *node = entries[id].node;
             struct nm_rule *rule = nm_select_rule(node, fsuid);
-            cur_frag = (id == index) ? nm_child_frag(nm_entries(array)[id].hash) : next_frag;
+            cur_frag = (id == index) ? nm_child_frag(entries[id].hash) : next_frag;
             has_more = true;
-            if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule)) &&
-                !(dedupe && (node->flags & NM_NODE_STOCK_EXISTS) && node->v_ino == node->stock_ino)) {
+            if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && !(dedupe && (node->flags & NM_NODE_STOCK_EXISTS) &&
+               node->v_ino == node->stock_ino) && (!native_view || nm_rule_needs_readdir(node, rule))) {
                 name_len = node->name_len;
                 if (likely(name_len <= NAME_MAX)) {
                     memcpy(name_buf, nm_node_name(node), name_len);
@@ -627,7 +628,7 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
                     do_emit = true;
                 }
             }
-            if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
+            if (id + 1 < (u32)array->count) next_frag = nm_child_frag(entries[id + 1].hash);
         }
         rcu_read_unlock();
         if (!has_more) break;
