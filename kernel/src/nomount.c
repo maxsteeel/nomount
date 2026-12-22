@@ -27,9 +27,14 @@ static inline void nm_uid_check_arm(void)
     if (!nm_uid_check_live()) static_branch_enable(&nm_uid_check_key);
 }
 
+static inline bool nm_uid_gate_needed(void)
+{
+    return READ_ONCE(nm_block_isolated_uids) || rcu_access_pointer(nm_uids);
+}
+
 static inline void nm_uid_check_disarm(void)
 {
-    if (nm_uid_check_live() && !rcu_access_pointer(nm_uids)) static_branch_disable(&nm_uid_check_key);
+    if (nm_uid_check_live() && !nm_uid_gate_needed()) static_branch_disable(&nm_uid_check_key);
 }
 
 static __always_inline bool nm_is_isolated_uid_blocked(uid_t target_uid)
@@ -45,10 +50,10 @@ static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
 {
     struct nm_uid_array *arr;
 
+    if (likely(!nm_uid_check_live())) return false;
     if (nm_is_isolated_uid_blocked(target_uid)) return true;
 
-    if (likely(!nm_uid_check_live() || !(arr = rcu_dereference(nm_uids))))
-        return false;
+    if (!(arr = rcu_dereference(nm_uids))) return false;
     if (nm_uid_bloom_test(arr, target_uid)) {
         for (int i = 0; i < arr->count; i++) {
             if (arr->uids[i] == target_uid)
@@ -62,8 +67,7 @@ static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
 {
     bool blocked;
 
-    if (likely(!nm_uid_check_live()))
-        return nm_is_isolated_uid_blocked(target_uid);
+    if (likely(!nm_uid_check_live())) return false;
 
     rcu_guard();
     blocked = nm_is_uid_blocked_rcu(target_uid);
@@ -639,11 +643,9 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 }
 
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
-                           struct nm_node *dir_node, bool native_view, bool opaque)
+                           struct nm_node *dir_node, bool native_view, bool opaque, uid_t fsuid, bool uid_blocked)
 {
     struct file *real_file = native_view ? file : file->private_data;
-    uid_t fsuid = current_fsuid().val;
-    bool uid_blocked = nm_is_uid_blocked(fsuid);
     int res = 0;
 
     bool no_proxy = dir_node && READ_ONCE(dir_node->needs_proxy_count) == 0;
@@ -767,13 +769,16 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     if (unlikely(!orig_fop || !dir_node))
         return orig_fop ? nm_call_iterate(file, ctx, orig_fop) : -ENOTDIR;
 
-    if (unlikely(dir_node->flags & NM_NODE_HAS_OPAQUE)) {
+    uid_t fsuid = current_fsuid().val;
+    bool uid_blocked = nm_is_uid_blocked(fsuid);
+
+    if (unlikely(!uid_blocked && (dir_node->flags & NM_NODE_HAS_OPAQUE))) {
         struct nm_rule *rule;
-        uid_t fsuid = current_fsuid().val;
-        if (!nm_is_uid_blocked(fsuid) && (rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))
+        rcu_guard();
+        if ((rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))
             opaque = true;
     }
-    res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque);
+    res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
     return res;
 }
 
@@ -1239,9 +1244,11 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 {
     struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
     struct file *real_file = file->private_data;
+    uid_t fsuid = current_fsuid().val;
 
     if (unlikely(!info)) return -ENODEV;
-    return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->node, false, info->opaque);
+    return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->node, false, info->opaque,
+                           fsuid, nm_is_uid_blocked(fsuid));
 }
 
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
@@ -2434,6 +2441,8 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         if (deny_start < uid || deny_end > uid_end) return -EINVAL;
     }
 
+    if (!deny_start && !deny_end && uid == 0 && uid_end == UINT_MAX) uid_end = 0;
+
     char *r_buf = NULL;
     if (r_path && r_len && !(r_buf = kmemdup_nul(r_path, r_len, GFP_KERNEL))) return -ENOMEM;
 
@@ -2516,6 +2525,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
     bool stub_virtual = false;
 
     while (len > 1 && path[len - 1] == '/') len--;
+    if (!deny_start && !deny_end && uid == 0 && uid_end == UINT_MAX) uid_end = 0;
     if (!(node = nm_find_node(path, len, nm_name_hash(path, len))) || !(old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex)))) return 0;
     while (pos < old->count &&
            (old->rules[pos].target_uid != uid || old->rules[pos].uid_end != uid_end ||
@@ -2646,7 +2656,11 @@ static void nm_clear_state(int clear_flags)
             nm_retire_node_locked(node);
         }
     }
-    if (clear_flags & NM_CLEAR_EXIT) nm_restore_superblocks();
+    if (clear_flags & NM_CLEAR_EXIT) {
+        WRITE_ONCE(nm_block_isolated_uids, false);
+        nm_uid_check_disarm();
+        nm_restore_superblocks();
+    }
     mutex_unlock(&nm_mutex);
 }
 
@@ -2818,7 +2832,11 @@ static __no_sanitize_undefined int nm_process_payload(unsigned long user_addr, u
             break;
 
         case NM_CMD_BLOCK_ISOLATED_UIDS:
+            mutex_lock(&nm_mutex);
             WRITE_ONCE(nm_block_isolated_uids, payload->arg1 != 0);
+            if (payload->arg1) nm_uid_check_arm();
+            else nm_uid_check_disarm();
+            mutex_unlock(&nm_mutex);
             break;
 
         case NM_CMD_GET_ISOLATED_STATE:
