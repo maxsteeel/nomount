@@ -50,12 +50,10 @@ const numberFormatterCache = Object.create(null);
 
 function formatNumber(value) {
     let formatter = numberFormatterCache[activeLocale];
-
     if (!formatter) {
         formatter = new Intl.NumberFormat(activeLocale);
         numberFormatterCache[activeLocale] = formatter;
     }
-
     return formatter.format(value);
 }
 
@@ -65,18 +63,11 @@ let driverAvailable = false;
 const TPL_RE = /{{\s*([^\s}]+(?:[ \t]+[^\s}]+)*)\s*}}/g;
 const translate = (key, reps) => {
     const str = translations[key] ?? key;
-
-    return reps
-        ? String(str).replace(TPL_RE, (_, n) => {
+    return reps ? String(str).replace(TPL_RE, (_, n) => {
             const value = reps[n];
-
-            if (typeof value === 'number') {
-                return formatNumber(value);
-            }
-
+            if (typeof value === 'number') return formatNumber(value);
             return value ?? '';
-        })
-        : str;
+        }) : str;
 };
 
 const translationsCache = {}; 
@@ -93,16 +84,34 @@ async function setAppLocale(locale, refreshView = true) {
         } catch { translationsCache[loc] = {}; }
     }));
 
-    translations = translationsCache[activeLocale];
+    translations = { ...(translationsCache['en'] || {}), ...(translationsCache[activeLocale] || {}) };
     document.documentElement.lang = activeLocale;
     document.documentElement.dir = RTL_LOCALES.has(activeLocale) ? 'rtl' : 'ltr';
     localStorage.setItem('nm_locale', activeLocale);
     if (!cachedI18nNodes) cachedI18nNodes = document.querySelectorAll('[data-i18n]');
 
     cachedI18nNodes.forEach(el => {
-        // if key even missing from en, keep the text hardcoded in the HTML instead of raw key
-        if (!(el.dataset.i18n in translations)) return;
-        const text = translate(el.dataset.i18n);
+        const key = el.dataset.i18n;
+        if (!(key in translations)) {
+            if (el._i18nApplied) {
+                // key was removed after being applied before; fall back to original HTML text
+                const fallback = el.dataset.i18nFallback;
+                if (fallback !== undefined) {
+                    const targetAttr = el.dataset.i18nAttr;
+                    if (targetAttr) el.setAttribute(targetAttr, fallback);
+                    else if ('placeholder' in el) el.placeholder = fallback;
+                    else el.textContent = fallback;
+                }
+            }
+            return;
+        }
+
+        if (!el._i18nApplied) {
+            const targetAttr = el.dataset.i18nAttr;
+            el.dataset.i18nFallback = targetAttr ? (el.getAttribute(targetAttr) || '') : ('placeholder' in el ? (el.placeholder || '') : (el.textContent || ''));
+            el._i18nApplied = true;
+        }
+        const text = translate(key);
         const targetAttr = el.dataset.i18nAttr;
 
         if (targetAttr) el.setAttribute(targetAttr, text);
