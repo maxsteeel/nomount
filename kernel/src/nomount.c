@@ -643,11 +643,9 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 }
 
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
-                           struct nm_node *dir_node, bool native_view, bool opaque)
+                           struct nm_node *dir_node, bool native_view, bool opaque, uid_t fsuid, bool uid_blocked)
 {
     struct file *real_file = native_view ? file : file->private_data;
-    uid_t fsuid = current_fsuid().val;
-    bool uid_blocked = nm_is_uid_blocked(fsuid);
     int res = 0;
 
     bool no_proxy = dir_node && READ_ONCE(dir_node->needs_proxy_count) == 0;
@@ -771,13 +769,16 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     if (unlikely(!orig_fop || !dir_node))
         return orig_fop ? nm_call_iterate(file, ctx, orig_fop) : -ENOTDIR;
 
-    if (unlikely(dir_node->flags & NM_NODE_HAS_OPAQUE)) {
+    uid_t fsuid = current_fsuid().val;
+    bool uid_blocked = nm_is_uid_blocked(fsuid);
+
+    if (unlikely(!uid_blocked && (dir_node->flags & NM_NODE_HAS_OPAQUE))) {
         struct nm_rule *rule;
-        uid_t fsuid = current_fsuid().val;
-        if (!nm_is_uid_blocked(fsuid) && (rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))
+        rcu_guard();
+        if ((rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))
             opaque = true;
     }
-    res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque);
+    res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
     return res;
 }
 
@@ -1243,9 +1244,11 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 {
     struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
     struct file *real_file = file->private_data;
+    uid_t fsuid = current_fsuid().val;
 
     if (unlikely(!info)) return -ENODEV;
-    return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->node, false, info->opaque);
+    return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->node, false, info->opaque,
+                           fsuid, nm_is_uid_blocked(fsuid));
 }
 
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
