@@ -2438,6 +2438,8 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         if (deny_start < uid || deny_end > uid_end) return -EINVAL;
     }
 
+    if (!deny_start && !deny_end && uid == 0 && uid_end == UINT_MAX) uid_end = 0;
+
     char *r_buf = NULL;
     if (r_path && r_len && !(r_buf = kmemdup_nul(r_path, r_len, GFP_KERNEL))) return -ENOMEM;
 
@@ -2520,6 +2522,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
     bool stub_virtual = false;
 
     while (len > 1 && path[len - 1] == '/') len--;
+    if (!deny_start && !deny_end && uid == 0 && uid_end == UINT_MAX) uid_end = 0;
     if (!(node = nm_find_node(path, len, nm_name_hash(path, len))) || !(old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex)))) return 0;
     while (pos < old->count &&
            (old->rules[pos].target_uid != uid || old->rules[pos].uid_end != uid_end ||
