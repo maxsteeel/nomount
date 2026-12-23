@@ -87,5 +87,7 @@
   "dump_now": "Дамп правил зараз",
   "dump_done": "Правила скинуто в журнал",
   "dump_failed": "Не вдалося скинути правила",
-  "modules_external": "Зовнішній"
+  "modules_external": "Зовнішній",
+  "expressive_palette": "Use expressive palette",
+  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
 }
