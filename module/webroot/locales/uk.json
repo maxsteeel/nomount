@@ -88,6 +88,6 @@
   "dump_done": "Правила скинуто в журнал",
   "dump_failed": "Не вдалося скинути правила",
   "modules_external": "Зовнішній",
-  "expressive_palette": "Use expressive palette",
-  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
+  "expressive_palette": "Використовуйте виразну палітру",
+  "expressive_palette_desc": "Використовуйте яскраві кольори. Вимкніть для більш нейтрального вигляду."
 }
