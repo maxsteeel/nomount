@@ -1731,20 +1731,18 @@ function initOptionsUI() {
         const initAdvancedPicker = () => {
             const { h, s, l } = hexToHSL(customColor);
             const hInp = document.getElementById('adv-slider-h'),
-                  sInp = document.getElementById('adv-slider-s'),
-                  lInp = document.getElementById('adv-slider-l');
+                  sInp = document.getElementById('adv-slider-s');
             const preview = document.getElementById('adv-color-preview');
             const hexInp = document.getElementById('adv-hex-input');
 
             hInp.value = h;
             sInp.value = s;
-            lInp.value = l;
 
             let isTypingHex = false;
             const updateLive = () => {
-                const hex = hslToHex(hInp.value, sInp.value, lInp.value);
+                const hex = hslToHex(hInp.value, sInp.value, l);
                 preview.style.backgroundColor = hex;
-                customColor = hex; 
+                customColor = hex;
                 applyAppearance();
                 if (!isTypingHex && hexInp)
                     hexInp.value = hex.substring(1).toUpperCase();
@@ -1752,7 +1750,6 @@ function initOptionsUI() {
 
             hInp.oninput = updateLive;
             sInp.oninput = updateLive;
-            lInp.oninput = updateLive;
             
             // Hex Input Logic
             if (hexInp) {
@@ -1769,7 +1766,6 @@ function initOptionsUI() {
                         const newHsl = hexToHSL(parsedHex);
                         hInp.value = newHsl.h;
                         sInp.value = newHsl.s;
-                        lInp.value = newHsl.l;
                         preview.style.backgroundColor = parsedHex;
                         customColor = parsedHex;
                         applyAppearance();
