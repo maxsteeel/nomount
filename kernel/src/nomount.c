@@ -374,7 +374,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_node *parent_node = NULL;
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
-    struct nm_rule *rule;
+    struct nm_rule *rule = NULL;
     bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
     uid_t fsuid;
 
@@ -392,18 +392,25 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     }
 
     struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
+    if (unlikely(!bound && (!parent_node || !rcu_access_pointer(parent_node->children)))) {
+        rcu_read_unlock();
+        return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+    }
+
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
         node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_find_child(parent_node, name->name, name->len) : NULL;
-    if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
-        has_rule = true;
-        if (rule->flags & NM_FLAG_WHITEOUT)
-            whiteout = true;
-        else if (inode && nm_inode_is_virtual(inode)) {
-            if (rule->flags & NM_FLAG_IS_DIR)
-                match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
-            else
-                match_rule = nm_binding_matches_rule(inode, rule);
+    if (node) {
+        struct nm_rule_array *arr = rcu_dereference(node->rules);
+        if (likely(!nm_uid_check_live()) && arr && !arr->uid_count) rule = arr->rules;
+        else if (!(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val)))) rule = nm_select_rule(node, fsuid);
+        if (rule) {
+            has_rule = true;
+            if (rule->flags & NM_FLAG_WHITEOUT) whiteout = true;
+            else if (inode && nm_inode_is_virtual(inode)) {
+                if (rule->flags & NM_FLAG_IS_DIR) match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
+                else match_rule = nm_binding_matches_rule(inode, rule);
+            }
         }
     }
     rcu_read_unlock();
