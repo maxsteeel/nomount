@@ -314,6 +314,7 @@ function renderThemePicker() {
 let activeTheme = localStorage.getItem('nm_theme') || 'system';
 let isMaterial = localStorage.getItem('nm_material') !== 'false';
 let customColor = localStorage.getItem('nm_custom_color') || '#6750a4';
+let useExpressivePalette = localStorage.getItem('nm_expressive') !== 'false';
 
 function hexToHSL(hex) {
     let r = parseInt(hex.slice(1, 3), 16) / 255;
@@ -404,6 +405,15 @@ const _PALETTE_HUES = {
     error:          4,
 };
 
+const _NEUTRAL_HUES = {
+    primary:        0,
+    secondary:      0,
+    tertiary:       0,
+    neutral:        0,
+    neutralVariant: 0,
+    error:          4,
+};
+
 const hslToHex = (h, s, l) => {
     l /= 100;
     const a = s * Math.min(l, 1 - l) / 100;
@@ -427,11 +437,18 @@ function computePalette(seedHex, scheme) {
     const seedHue = seedH / 360;
     const seedSat = seedS / 100;
     const roles = _PALETTE_ROLES[scheme] || _PALETTE_ROLES.light;
+    const hues = useExpressivePalette ? _PALETTE_HUES : _NEUTRAL_HUES;
 
     const out = {};
     for (const [role, [palette, tone, chroma]] of Object.entries(roles)) {
-        const h = (palette === 'error') ? _PALETTE_HUES.error / 360 : (seedHue + _PALETTE_HUES[palette] / 360 + 1) % 1;
-        const s = (palette === 'error') ? chroma : seedSat * chroma;
+        const hueOffset = hues[palette] ?? 0;
+        const h = (palette === 'error') ? _PALETTE_HUES.error / 360 : (seedHue + hueOffset / 360 + 1) % 1;
+        let s;
+        if (palette === 'error') s = chroma;
+        else if (palette === 'primary') s = seedSat * chroma;
+        else if (!useExpressivePalette && (palette === 'neutral' || palette === 'neutralVariant')) s = 0;
+        else if (!useExpressivePalette) s = seedSat * Math.min(chroma, 0.50);
+        else s = seedSat * chroma;
         out['--md-sys-color-' + role.replace(/[A-Z]/g, c => '-' + c.toLowerCase())] =
             _tone(h, s, tone);
     }
@@ -607,7 +624,7 @@ applyAppearance();
 let nmThemeDirty = false;
 async function syncThemeToDisk() {
     nmThemeDirty = true;
-    const config = { theme: activeTheme, material: isMaterial, color: customColor, seed: _nmSeed || null };
+    const config = { theme: activeTheme, material: isMaterial, color: customColor, expressive: useExpressivePalette, seed: _nmSeed || null };
     const jsonStr = JSON.stringify(config);
     const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
     await exec(`mkdir -p ${NM_DATA} && echo "${b64}" | base64 -d > ${FILES.theme}.tmp && mv -f ${FILES.theme}.tmp ${FILES.theme}`);
@@ -630,30 +647,41 @@ async function restoreThemeFromDisk() {
         const diskTheme = (config.theme && config.theme in THEME_NAMES) ? config.theme : activeTheme;
         const diskMaterial = config.material !== undefined ? Boolean(config.material) : isMaterial;
         const diskColor = (typeof config.color === 'string' && /^#[0-9a-f]{6}$/i.test(config.color)) ? config.color : customColor;
+        const diskExpressive = config.expressive !== undefined ? Boolean(config.expressive) : useExpressivePalette;
 
-        if (diskTheme === activeTheme && diskMaterial === isMaterial && diskColor === customColor) return;
+        if (diskTheme === activeTheme && diskMaterial === isMaterial && diskColor === customColor && diskExpressive === useExpressivePalette) return;
 
         activeTheme = diskTheme;
         isMaterial = diskMaterial;
         customColor = diskColor;
+        useExpressivePalette = diskExpressive;
         localStorage.setItem('nm_theme', activeTheme);
         localStorage.setItem('nm_material', isMaterial);
         localStorage.setItem('nm_custom_color', customColor);
+        localStorage.setItem('nm_expressive', useExpressivePalette);
 
         applyAppearance();
         if (document.getElementById('theme-select-menu')) renderThemePicker();
 
         const swMat = document.querySelector('#setting-material input');
+        const swExpressive = document.querySelector('#setting-expressive input');
         const customColCard = document.getElementById('custom-color-card');
         const colorIndicator = document.getElementById('custom-color-indicator');
         const matCard = swMat?.closest('.segment-card');
+        const expressiveCard = swExpressive?.closest('.segment-card');
 
         if (swMat) swMat.checked = isMaterial;
+        if (swExpressive) swExpressive.checked = useExpressivePalette;
         if (customColCard) customColCard.style.display = isMaterial ? 'none' : '';
         if (colorIndicator) colorIndicator.style.backgroundColor = customColor;
+        // When custom color is hidden (material on), expressive is the visible last card.
+        if (expressiveCard) {
+            expressiveCard.style.borderEndStartRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+            expressiveCard.style.borderEndEndRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+        }
         if (matCard) {
-            matCard.style.borderEndStartRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
-            matCard.style.borderEndEndRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+            matCard.style.borderEndStartRadius = '';
+            matCard.style.borderEndEndRadius = '';
         }
     } catch (e) {}
 }
@@ -1631,6 +1659,7 @@ function initOptionsUI() {
     renderThemePicker();
 
     const swMat = document.querySelector('#setting-material input');
+    const swExpressive = document.querySelector('#setting-expressive input');
     const customColCard = document.getElementById('custom-color-card');
     const colorIndicator = document.getElementById('custom-color-indicator');
     const dialogPresets = document.getElementById('dialog-color-presets');
@@ -1638,15 +1667,22 @@ function initOptionsUI() {
 
     if (swMat && customColCard && colorIndicator) {
         const matCard = swMat.closest('.segment-card');
+        const expressiveCard = swExpressive ? swExpressive.closest('.segment-card') : null;
         const updateAppearanceCards = () => {
-            customColCard.style.display = isMaterial ? 'none' : ''; 
+            customColCard.style.display = isMaterial ? 'none' : '';
+            // when custom color is hidden, expressive is the visual last card in this group
+            if (expressiveCard) {
+                expressiveCard.style.borderEndStartRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+                expressiveCard.style.borderEndEndRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+            }
             if (matCard) {
-                matCard.style.borderEndStartRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
-                matCard.style.borderEndEndRadius = isMaterial ? 'var(--nm-segment-outer-corner)' : '';
+                matCard.style.borderEndStartRadius = '';
+                matCard.style.borderEndEndRadius = '';
             }
         };
 
         swMat.checked = isMaterial;
+        if (swExpressive) swExpressive.checked = useExpressivePalette;
         colorIndicator.style.backgroundColor = customColor;
         updateAppearanceCards();
 
@@ -1658,6 +1694,15 @@ function initOptionsUI() {
             applyAppearance();
             syncThemeToDisk();
         };
+
+        if (swExpressive) {
+            swExpressive.onchange = (e) => {
+                useExpressivePalette = e.target.checked;
+                localStorage.setItem('nm_expressive', useExpressivePalette);
+                applyAppearance();
+                syncThemeToDisk();
+            };
+        }
 
         let originalColor = customColor;
         let isAdvOpen = false;
