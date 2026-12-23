@@ -87,5 +87,7 @@
   "dump_now": "Dump rules now",
   "dump_done": "Rules dumped to logcat",
   "dump_failed": "Failed to dump rules",
-  "modules_external": "External"
+  "modules_external": "External",
+  "expressive_palette": "Use expressive palette",
+  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
 }
