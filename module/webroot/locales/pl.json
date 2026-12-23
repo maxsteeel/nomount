@@ -87,5 +87,7 @@
   "dump_now": "Zrzuć reguły teraz",
   "dump_done": "Reguły zostały zrzucone do logcata",
   "dump_failed": "Nie udało się zrzucić reguł",
-  "modules_external": "External"
+  "modules_external": "External",
+  "expressive_palette": "Use expressive palette",
+  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
 }
