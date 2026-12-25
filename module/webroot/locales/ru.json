@@ -87,5 +87,7 @@
   "dump_now": "Сдампить правила сейчас",
   "dump_done": "Правила были сброшены в logcat",
   "dump_failed": "Не удалось сдампить правила",
-  "modules_external": "External"
+  "modules_external": "Внешний",
+  "expressive_palette": "Использовать палитру expressive",
+  "expressive_palette_desc": "Использовать яркие цвета. Отключите для более нейтрального вида."
 }

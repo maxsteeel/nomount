@@ -87,5 +87,7 @@
   "dump_now": "Volcar reglas ahora",
   "dump_done": "Reglas volcadas al logcat",
   "dump_failed": "Error al volcar las reglas",
-  "modules_external": "Externo"
+  "modules_external": "Externo",
+  "expressive_palette": "Usar una paleta expresiva",
+  "expressive_palette_desc": "Utiliza colores vibrantes. Desactívalo para un aspecto más neutral."
 }

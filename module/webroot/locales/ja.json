@@ -87,5 +87,7 @@
   "dump_now": "今すぐルールを出力",
   "dump_done": "logcat にルールを出力しました",
   "dump_failed": "ルールの出力に失敗しました",
-  "modules_external": "外部モジュール"
+  "modules_external": "外部モジュール",
+  "expressive_palette": "Use expressive palette",
+  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
 }
