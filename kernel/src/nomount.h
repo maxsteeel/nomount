@@ -114,6 +114,7 @@ struct nm_child_array {
     struct rcu_head rcu;
     int count;
     u16 bucket_slots;
+    u64 bloom[2];
     u32 starts[] __aligned(4);
 };
 
@@ -411,6 +412,16 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
 
 static inline u32 nm_name_hash(const char *name, size_t len) {
     return full_name_hash((const void *)(unsigned long)nm_name_salt, name, len);
+}
+
+static inline bool nm_child_bloom_maybe(const struct nm_child_array *arr, const char *name, size_t len, u32 *hash_out)
+{
+    u32 h = nm_name_hash(name, len);
+
+    *hash_out = h;
+    if (!arr || !arr->count || arr->count > 128)
+        return true;
+    return (arr->bloom[0] >> (h & 63)) & 1 && (arr->bloom[1] >> ((h >> 6) & 63)) & 1;
 }
 
 static inline struct dentry *nm_hash_and_lookup(struct dentry *dir, struct qstr *n) {
