@@ -1,7 +1,7 @@
 id=nomount
 metamodule=true
 name=NoMount
-version=v2.4.0
+version=v2.4.1
 versionCode=
 author=maxsteeel
 description=A kernel-level VFS path redirection metamodule for KernelSU and APatch.
