@@ -87,5 +87,7 @@
   "dump_now": "Xuất các quy tắc ngay",
   "dump_done": "Đã xuất các quy tắc vào logcat",
   "dump_failed": "Xuất quy tắc thất bại",
-  "modules_external": "Nguồn ngoài"
+  "modules_external": "Nguồn ngoài",
+  "expressive_palette": "Use expressive palette",
+  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
 }

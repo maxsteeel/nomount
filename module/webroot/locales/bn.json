@@ -87,5 +87,7 @@
   "dump_now": "এখনই নিয়মগুলো লগে লিখুন",
   "dump_done": "নিয়মগুলো logcat-এ লেখা হয়েছে",
   "dump_failed": "নিয়মগুলো লগে লিখতে ব্যর্থ হয়েছে",
-  "modules_external": "External"
+  "modules_external": "এক্সটার্নাল",
+  "expressive_palette": "এক্সপ্রেসিভ প্যালেট ব্যবহার করুন",
+  "expressive_palette_desc": "প্রাণবন্ত রঙ ব্যবহার করুন। আরও স্বাভাবিক লুকের জন্য এটি বন্ধ রাখুন।"
 }
