@@ -381,6 +381,7 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
+    if (!r_inode) return;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     v_inode->i_atime_sec = r_inode->i_atime_sec;
     v_inode->i_atime_nsec = r_inode->i_atime_nsec;

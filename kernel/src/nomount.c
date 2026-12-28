@@ -199,7 +199,10 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
         set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
-        nm_sync_inode_times(inode, r_inode);
+        if (!nm_is_immutable_fs(inode->i_sb))
+            nm_sync_inode_times(inode, r_inode);
+        else if (inode->i_sb->s_root)
+            nm_sync_inode_times(inode, d_backing_inode(inode->i_sb->s_root));
         inode->i_mapping = r_inode->i_mapping;
         inode->i_generation = r_inode->i_generation;
         inode->i_op = (!S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
@@ -1331,29 +1334,38 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
     struct inode *r_inode, *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
+    bool immutable = false;
     int res = 0;
 
     if (unlikely(!info)) return -EIO;
-    if (unlikely(!(r_inode = info->r_inode) || !r_inode->i_nlink || !r_inode->i_op || !r_inode->i_op->getattr)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
-#else
-        generic_fillattr(IDMAP_CALL v_inode, stat);
-#endif
-    } else {
-#ifndef NM_HAS_GETATTR_REQUEST_MASK
-        res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
-#else
-        res = r_inode->i_op->getattr(IDMAP_PATH(info->r_path) &info->r_path, stat, request_mask, query_flags);
-#endif
-        if (likely(res == 0)) {
-            stat->ino = v_inode->i_ino;
-            stat->dev = v_inode->i_sb->s_dev;
-            stat->mode = nm_visible_mode(stat->mode);
-        }
-    }
+    if (nm_is_immutable_fs(v_inode->i_sb)) { immutable = true; goto fill; }
+    if (unlikely(!(r_inode = info->r_inode) || !r_inode->i_nlink || !r_inode->i_op || !r_inode->i_op->getattr)) goto fill;
 
+#ifndef NM_HAS_GETATTR_REQUEST_MASK
+    res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
+#else
+    res = r_inode->i_op->getattr(IDMAP_PATH(info->r_path) &info->r_path, stat, request_mask, query_flags);
+#endif
+    if (likely(res == 0)) {
+        stat->ino = v_inode->i_ino;
+        stat->dev = v_inode->i_sb->s_dev;
+        stat->mode = nm_visible_mode(stat->mode);
+    }
     return res;
+
+fill:
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
+#else
+    generic_fillattr(IDMAP_CALL v_inode, stat);
+#endif
+#ifdef NM_HAS_GETATTR_REQUEST_MASK
+    if (immutable) {
+        stat->attributes |= STATX_ATTR_IMMUTABLE;
+        stat->attributes_mask |= (STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
+    }
+#endif
+    return 0;
 }
 
 static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
