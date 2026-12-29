@@ -940,6 +940,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
     bool cookie_mode = cur && cur->index >= 0;
     bool opaque = false;
+    int ret = 0;
 
     if (cur && cur->index < 0) {
         file->private_data = cur->orig_priv;
@@ -951,8 +952,8 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     orig_fop = rcu_dereference(file->f_op);
     if ((nm_fop = nm_get_nm_fop(orig_fop))) {
         orig_fop = nm_fop->orig_fop;
-        if ((n = rcu_dereference(nm_fop->node)) && rcu_access_pointer(n->children) &&
-            (READ_ONCE(n->readdir_count) || cookie_mode))
+        if (orig_fop && (n = rcu_dereference(nm_fop->node)) && rcu_access_pointer(n->children) &&
+            (READ_ONCE(n->readdir_count) || cookie_mode) && atomic_inc_not_zero(&n->refs))
             dir_node = n;
     }
     rcu_read_unlock();
@@ -979,9 +980,11 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     if (cookie_mode) {
         if (likely(!uid_blocked))
             nm_emit_virtual_children(ctx, dir_node, fsuid, true, cur->dedupe, cur);
-        return 0;
+    } else {
+        ret = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
     }
-    return nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
+    nm_node_put(dir_node);
+    return ret;
 }
 
 static int nm_hijacked_dir_release(struct inode *inode, struct file *file)
