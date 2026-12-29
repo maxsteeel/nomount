@@ -1292,9 +1292,23 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
         return copy_to_user((void __user *)arg, &res, sizeof(res)) ? -EFAULT : 0;
     }
 
+#ifdef CONFIG_COMPAT
+    case FS_IOC32_GETFLAGS:
+#endif
     case FS_IOC_GETFLAGS: {
         struct inode *r_inode = info ? info->r_inode : NULL;
+        int __user *out = (int __user *)arg;
         unsigned int flags = 0;
+#ifdef CONFIG_COMPAT
+        if (compat) out = compat_ptr(arg);
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
+        if (r_inode && (r_inode->i_fop->unlocked_ioctl
+#ifdef CONFIG_COMPAT
+                        || r_inode->i_fop->compat_ioctl
+#endif
+                       )) break;
+#endif
         if (r_inode) {
             if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
             if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
@@ -1304,28 +1318,13 @@ static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, boo
             if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
             #endif
         }
-        return put_user(flags, (int __user *)arg);
+        return put_user(flags, out);
     }
 
     case FS_IOC_GETVERSION:
         return put_user(inode->i_generation, (int __user *)arg);
 
 #ifdef CONFIG_COMPAT
-    case FS_IOC32_GETFLAGS: {
-        struct inode *r_inode = info ? info->r_inode : NULL;
-        unsigned int flags = 0;
-        if (r_inode) {
-            if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
-            if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
-            if (IS_IMMUTABLE(r_inode)) flags |= FS_IMMUTABLE_FL;
-            if (IS_NOATIME(r_inode)) flags |= FS_NOATIME_FL;
-            #ifdef FS_VERITY_FL
-            if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
-            #endif
-        }
-        return put_user(flags, (compat_uint_t __user *)arg);
-    }
-
     case FS_IOC32_GETVERSION:
         return put_user(inode->i_generation, (compat_uint_t __user *)arg);
 #endif
@@ -1394,6 +1393,20 @@ static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 }
 
 /** Inode operations **/
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+static int nm_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
+#else
+static int nm_fileattr_get(struct dentry *dentry, struct fileattr *fa)
+#endif
+{
+    struct nm_inode_info *info = d_inode(dentry)->i_private;
+
+    if (!info || !info->r_path.dentry) return -ENOIOCTLCMD;
+    return vfs_fileattr_get(info->r_path.dentry, fa);
+}
+#endif
+
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
     struct nm_inode_info *info = d_backing_inode(dentry)->i_private;
@@ -1731,6 +1744,9 @@ static const struct file_operations nm_file_fops = {
 
 static const struct inode_operations nm_file_iops = {
     .getattr = nm_getattr,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+    .fileattr_get = nm_fileattr_get,
+#endif
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
     .get_link = nm_get_link,

@@ -18,6 +18,9 @@
 #include <linux/random.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#include <linux/fileattr.h>
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 #include <linux/fscrypt.h>
 #endif
