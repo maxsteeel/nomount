@@ -662,6 +662,7 @@ struct nm_proxy_ctx {
     bool many;
     uid_t fsuid;
     bool stopped;
+    bool emitted;
     bool native_view;
 };
 
@@ -709,6 +710,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     ret = orig_ctx->actor(orig_ctx, name, namelen, offset, ino, d_type);
     proxy->ctx.pos = orig_ctx->pos;
     if (unlikely(ret != NM_ACTOR_CONTINUE)) proxy->stopped = true;
+    else proxy->emitted = true;
 
     return ret;
 }
@@ -865,9 +867,14 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
             }
         }
     }
-    loff_t prev_pos = ctx->pos;
-    res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);
-    ctx->pos = proxy_ctx.ctx.pos;
+    loff_t prev_pos;
+    bool immutable = nm_is_immutable_fs(file_inode(real_file)->i_sb);
+    do {
+        prev_pos = proxy_ctx.ctx.pos;
+        res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);
+        ctx->pos = proxy_ctx.ctx.pos;
+    } while (!res && !proxy_ctx.stopped && !proxy_ctx.emitted && ctx->pos != prev_pos &&
+             (!immutable || ctx->pos < i_size_read(file_inode(real_file))));
     if (targets) {
         for (int i = 0; i < proxy_ctx.nr_targets; i++)
             nm_node_put(targets[i].node);
@@ -876,7 +883,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         nm_node_put(proxy_ctx.fast.node);
     }
     if (res < 0 || proxy_ctx.stopped) return res;
-    if (nm_is_immutable_fs(file_inode(real_file)->i_sb)) {
+    if (immutable) {
         if (ctx->pos < i_size_read(file_inode(real_file))) return res;
     } else if (ctx->pos != prev_pos) {
         return res;
