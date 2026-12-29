@@ -268,21 +268,24 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
 }
 
 /** Backing name validation **/
-static __always_inline bool nm_backing_name_matches(struct dentry *dentry, struct dentry *parent, const struct qstr *name, unsigned int *hash)
+static __always_inline bool nm_backing_name_matches(struct dentry *dentry, struct dentry *parent,
+                                                   const struct qstr *name, unsigned int *dflags,
+                                                   unsigned int *hash, bool rcu_walk)
 {
     const char *wanted;
     unsigned int len, seq;
     bool valid;
 
-    rcu_read_lock();
+    if (!rcu_walk) rcu_read_lock();
     wanted = READ_ONCE(name->name);
     len = READ_ONCE(name->len);
     seq = raw_seqcount_begin(&dentry->d_seq);
     valid = READ_ONCE(dentry->d_parent) == parent && !d_unlinked(dentry) &&
             READ_ONCE(dentry->d_name.len) == len && !memcmp(READ_ONCE(dentry->d_name.name), wanted, len);
-    *hash = READ_ONCE(dentry->d_name.hash);
+    *dflags = READ_ONCE(dentry->d_flags);
+    if (hash && unlikely(*dflags & DCACHE_OP_REVALIDATE)) *hash = READ_ONCE(dentry->d_name.hash);
     if (read_seqcount_retry(&dentry->d_seq, seq)) valid = false;
-    rcu_read_unlock();
+    if (!rcu_walk) rcu_read_unlock();
     return valid;
 }
 
@@ -301,13 +304,12 @@ static bool nm_inode_matches_binding(struct inode *inode, const struct path *pat
     return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
-static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
+static bool nm_binding_matches_rule(struct inode *inode, struct nm_inode_info *info, const struct nm_rule *rule)
 {
-    struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct dentry *d, *rd;
     struct inode *r_inode;
 
-    if (unlikely(!info || info->backing_child || inode->i_op != &nm_file_iops || info->opaque))
+    if (unlikely(!info || info->backing_child || info->opaque))
         return false;
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
@@ -404,8 +406,13 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     struct inode *b_dir = pinfo ? pinfo->r_inode : NULL;
     struct dentry *backing_parent, *pinned, *backing;
     int mask = MAY_EXEC, ret;
+    unsigned int dflags;
+    unsigned int *hash_out = NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
     unsigned int hash;
-    bool valid;
+    hash_out = &hash;
+#endif
+    bool valid, rcu_walk = flags & LOOKUP_RCU;
 
     if (!b_dir) return nm_drop_dentry(dentry, flags);
     backing_parent = pinfo->r_path.dentry;
@@ -415,11 +422,12 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     if (flags & LOOKUP_RCU) mask |= MAY_NOT_BLOCK;
     if ((ret = nm_inode_permission(b_dir, mask))) return (flags & LOOKUP_RCU) ? -ECHILD : ret;
 
-    if (!(pinned = READ_ONCE(info->r_path.dentry)) || !nm_backing_name_matches(pinned, backing_parent, name, &hash))
+    pinned = info->r_path.dentry;
+    if (!pinned || !nm_backing_name_matches(pinned, backing_parent, name, &dflags, hash_out, rcu_walk))
         goto slow_lookup;
 
     ret = 1;
-    if (unlikely(READ_ONCE(pinned->d_flags) & DCACHE_OP_REVALIDATE)) {
+    if (unlikely(dflags & DCACHE_OP_REVALIDATE)) {
         const struct dentry_operations *dops = READ_ONCE(pinned->d_op);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
@@ -431,7 +439,6 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
 #endif
     }
     if (ret > 0) {
-        if (pinned != READ_ONCE(info->r_path.dentry)) goto slow_lookup;
         valid = d_is_positive(pinned) && nm_inode_matches_attrs(inode, info->r_inode);
         return valid ? 1 : nm_drop_dentry(dentry, flags);
     }
@@ -443,7 +450,7 @@ slow_lookup:
     if (flags & LOOKUP_RCU) return -ECHILD;
     backing = nm_lookup_one_len_unlocked(name->name, backing_parent, name->len);
     if (IS_ERR(backing)) return PTR_ERR(backing);
-    valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, info->r_inode);
+    valid = backing == info->r_path.dentry && d_is_positive(backing) && nm_inode_matches_attrs(inode, info->r_inode);
     dput(backing);
     return valid ? 1 : nm_drop_dentry(dentry, flags);
 }
@@ -453,15 +460,17 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_node *parent_node = NULL;
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
-    struct nm_rule *rule = NULL;
-    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
-    uid_t fsuid;
+    const struct dentry_operations *orig_dops;
+    bool has_rule = false, match_rule = false, rcu_walk = flags & LOOKUP_RCU;
 
     if (unlikely(!parent_inode)) return 1;
-    if ((flags & LOOKUP_RENAME_TARGET) && inode && nm_inode_is_virtual(inode))
-        return (flags & LOOKUP_RCU) ? -ECHILD : -EPERM;
+    const struct inode_operations *inode_iop = inode ? READ_ONCE(inode->i_op) : NULL;
+    bool is_virtual = inode_iop == &nm_file_iops || inode_iop == &nm_dir_iops;
+    if ((flags & LOOKUP_RENAME_TARGET) && is_virtual)
+        return rcu_walk ? -ECHILD : -EPERM;
 
-    rcu_read_lock();
+    /* LOOKUP_RCU callers already hold the VFS read-side section. */
+    if (!rcu_walk) rcu_read_lock();
     const struct inode_operations *parent_iop = rcu_dereference(parent_inode->i_op);
     if (parent_iop == &nm_dir_iops) {
         struct nm_inode_info *pinfo = rcu_dereference(parent_inode->i_private);
@@ -470,42 +479,51 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         parent_node = rcu_dereference(iop->node);
     }
 
-    struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
-    if (unlikely(!bound && (!parent_node || !rcu_access_pointer(parent_node->children)))) {
-        rcu_read_unlock();
-        return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
-    }
+    struct nm_inode_info *bound = is_virtual ? rcu_dereference(inode->i_private) : NULL;
+    if (unlikely(!bound && (!parent_node || !rcu_access_pointer(parent_node->children))))
+        goto passthrough;
 
     struct nm_node *node = bound ? bound->node : NULL;
-    if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules)) {
+    struct nm_rule_array *arr;
+    if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) ||
+        !(arr = rcu_dereference(node->rules))) {
         node = nm_child_lookup(parent_node, name->name, name->len);
+        arr = node ? rcu_dereference(node->rules) : NULL;
     }
-    if (node) {
-        struct nm_rule_array *arr = rcu_dereference(node->rules);
-        if (likely(!nm_uid_check_live()) && arr && !arr->uid_count) rule = arr->rules;
-        else if (!(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val)))) rule = nm_select_rule(node, fsuid);
+    if (arr) {
+        uid_t fsuid = 0;
+
+        if (unlikely(nm_uid_check_live())) {
+            fsuid = current_fsuid().val;
+            if (nm_check_uid_blocked_rcu(fsuid)) goto resolved;
+        } else if (arr->uid_count) {
+            fsuid = current_fsuid().val;
+        }
+        struct nm_rule *rule = nm_select_rule_from_array(arr, fsuid);
         if (rule) {
             has_rule = true;
-            if (rule->flags & NM_FLAG_WHITEOUT) whiteout = true;
-            else if (inode && nm_inode_is_virtual(inode)) {
+            if (rule->flags & NM_FLAG_WHITEOUT) match_rule = !inode;
+            else if (is_virtual) {
                 if (rule->flags & NM_FLAG_IS_DIR)
                     match_rule = nm_dir_binding_matches_rule(inode, bound, rule, node);
-                else match_rule = nm_binding_matches_rule(inode, rule);
+                else if (inode_iop == &nm_file_iops)
+                    match_rule = nm_binding_matches_rule(inode, bound, rule);
             }
         }
     }
-    rcu_read_unlock();
 
-    if ((whiteout && !inode) || match_rule) return 1;
-    if (inode && nm_inode_is_virtual(inode)) {
-        if (!has_rule && bound && bound->backing_child)
-            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
-        return nm_drop_dentry(dentry, flags);
-    }
+resolved:
+    if (!has_rule && !is_virtual) goto passthrough;
+    if (!rcu_walk) rcu_read_unlock();
+    if (match_rule) return 1;
+    if (!has_rule && bound && bound->backing_child)
+        return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
+    return nm_drop_dentry(dentry, flags);
 
-    if (has_rule)
-        return nm_drop_dentry(dentry, flags);
-    return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+passthrough:
+    orig_dops = nm_get_orig_dops(iop);
+    if (!rcu_walk) rcu_read_unlock();
+    return nm_call_orig_revalidate(orig_dops, parent_inode, name, dentry, flags);
 }
 
 
