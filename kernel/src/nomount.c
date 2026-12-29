@@ -631,7 +631,7 @@ struct nm_proxy_target {
 #define NM_CURSOR_MAGIC 0x4E4D4343U /* "NMCC" */
 struct nm_dir_cursor {
     u32 magic;
-    s32 index;
+    u32 index;
     void *orig_priv;
     bool dedupe;
 };
@@ -643,7 +643,7 @@ static inline struct nm_dir_cursor *nm_dir_cursor_of(struct file *file)
             cur->magic == NM_CURSOR_MAGIC) ? cur : NULL;
 }
 
-static struct nm_dir_cursor *nm_dir_cursor_new(struct file *file, s32 index, bool dedupe)
+static struct nm_dir_cursor *nm_dir_cursor_new(struct file *file, u32 index, bool dedupe)
 {
     struct nm_dir_cursor *cur = kmalloc(sizeof(*cur), GFP_KERNEL);
     if (!cur) return NULL;
@@ -659,16 +659,14 @@ static loff_t nm_dir_cursor_llseek(struct file *file, loff_t offset, int whence,
 {
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
     if (cur) {
-        if (cur->index >= 0) {
-            if (whence == SEEK_CUR && !offset) return (loff_t)cur->index + 1;
-            if (whence == SEEK_SET && offset > 0 && offset <= INT_MAX) {
-                cur->index = (s32)offset - 1;
-                file->f_pos = offset;
+        if (whence == SEEK_CUR && !offset) return (loff_t)cur->index + 1;
+        if (whence == SEEK_SET && offset > 0 && offset <= INT_MAX) {
+            cur->index = (u32)offset - 1;
+            file->f_pos = offset;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-                file->f_version = 0;
+            file->f_version = 0;
 #endif
-                return offset;
-            }
+            return offset;
         }
         file->private_data = cur->orig_priv;
         kfree(cur);
@@ -774,7 +772,7 @@ static inline void nm_emit_virtual_children(struct file *file, struct dir_contex
     if (unlikely(!dir_node)) return;
 
     char name_buf[NAME_MAX + 1] _uninitialized;
-    u32 id = cur && cur->index > 0 ? (u32)cur->index : 0;
+    u32 id = cur ? cur->index : 0;
     for (;; id++) {
         int name_len = 0;
         unsigned long v_ino = 0;
@@ -809,17 +807,16 @@ static inline void nm_emit_virtual_children(struct file *file, struct dir_contex
         ctx->pos = (loff_t)(id + 1);
         if (unlikely(!dir_emit(ctx, name_buf, name_len, v_ino, d_type))) break;
     }
-    if (cur) cur->index = (s32)id;
+    if (cur) cur->index = id;
 }
 
 static int nm_iterate_backing(struct file *file, struct file *real_file, struct dir_context *ctx,
                               const struct file_operations *fop)
 {
+    if (file == real_file) return nm_call_iterate(file, ctx, fop);
     struct inode *inode = file_inode(real_file);
     bool shared = fop->iterate_shared != NULL;
     int ret;
-
-    if (file == real_file) return nm_call_iterate(file, ctx, fop);
     if (shared) inode_lock_shared(inode);
     else inode_lock(inode);
     ret = IS_DEADDIR(inode) ? -ENOENT : nm_call_iterate(real_file, ctx, fop);
@@ -832,31 +829,29 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
                            struct nm_node *dir_node, bool native_view, bool opaque, uid_t fsuid, bool uid_blocked)
 {
     struct file *real_file = native_view ? file : file->private_data;
-    int needs_proxy_count = dir_node ? READ_ONCE(dir_node->needs_proxy_count) : 0;
     int res = 0;
-    bool no_proxy = needs_proxy_count == 0;
-    bool dedupe = !opaque && real_file && native_view && nm_is_native_fs_supported(file_inode(real_file)->i_sb);
-
-    if (dir_node && no_proxy && real_file && rcu_access_pointer(dir_node->children)) {
-        struct super_block *sb = file_inode(real_file)->i_sb;
-        unsigned long magic = sb->s_magic;
-        if (((magic == EXT4_SUPER_MAGIC || magic == F2FS_SUPER_MAGIC) && !sb_rdonly(sb)) || !native_view)
-            no_proxy = false;
-    }
+    bool dedupe = false;
 
     if ((opaque && !uid_blocked) || !real_file) {
         if (ctx->pos < 2 && !dir_emit_dots(file, ctx)) return 0;
         goto emit_virtual;
     }
-    if (unlikely(uid_blocked || !dir_node))
+    if (uid_blocked || !dir_node || !rcu_access_pointer(dir_node->children))
         return nm_iterate_backing(file, real_file, ctx, fop);
 
+    int needs_proxy_count = READ_ONCE(dir_node->needs_proxy_count);
+    struct inode *real_inode = file_inode(real_file);
+    struct super_block *sb = real_inode->i_sb;
+    bool immutable = nm_is_immutable_fs(sb);
+    bool no_proxy = !needs_proxy_count && native_view &&
+                    ((sb->s_magic != EXT4_SUPER_MAGIC && sb->s_magic != F2FS_SUPER_MAGIC) || sb_rdonly(sb));
+    dedupe = native_view && nm_is_native_fs_supported(sb);
     if (no_proxy) {
         loff_t prev_pos = ctx->pos;
         res = nm_iterate_backing(file, real_file, ctx, fop);
         if (res < 0) return res;
-        if (nm_is_immutable_fs(file_inode(real_file)->i_sb)) {
-            if (ctx->pos < i_size_read(file_inode(real_file))) return res;
+        if (immutable) {
+            if (ctx->pos < i_size_read(real_inode)) return res;
         } else if (ctx->pos != prev_pos) {
             return res;
         }
@@ -912,13 +907,12 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         }
     }
     loff_t prev_pos;
-    bool immutable = nm_is_immutable_fs(file_inode(real_file)->i_sb);
     do {
         prev_pos = proxy_ctx.ctx.pos;
         res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);
         ctx->pos = proxy_ctx.ctx.pos;
     } while (!res && !proxy_ctx.stopped && !proxy_ctx.emitted && ctx->pos != prev_pos &&
-             (!immutable || ctx->pos < i_size_read(file_inode(real_file))));
+             (!immutable || ctx->pos < i_size_read(real_inode)));
     if (targets) {
         for (int i = 0; i < proxy_ctx.nr_targets; i++)
             nm_node_put(targets[i].node);
@@ -928,7 +922,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     }
     if (res < 0 || proxy_ctx.stopped) return res;
     if (immutable) {
-        if (ctx->pos < i_size_read(file_inode(real_file))) return res;
+        if (ctx->pos < i_size_read(real_inode)) return res;
     } else if (ctx->pos != prev_pos) {
         return res;
     }
@@ -983,22 +977,15 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     struct nm_node *n, *dir_node = NULL;
     struct nm_dir_ops *nm_fop;
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
-    bool cookie_mode = cur && cur->index >= 0;
     bool opaque = false;
     int ret = 0;
-
-    if (cur && cur->index < 0) {
-        file->private_data = cur->orig_priv;
-        kfree(cur);
-        cur = NULL;
-    }
 
     rcu_read_lock();
     orig_fop = rcu_dereference(file->f_op);
     if ((nm_fop = nm_get_nm_fop(orig_fop))) {
         orig_fop = nm_fop->orig_fop;
         if (orig_fop && (n = rcu_dereference(nm_fop->node)) && rcu_access_pointer(n->children) &&
-            (READ_ONCE(n->readdir_count) || cookie_mode) && atomic_inc_not_zero(&n->refs))
+            (READ_ONCE(n->readdir_count) || cur) && atomic_inc_not_zero(&n->refs))
             dir_node = n;
     }
     rcu_read_unlock();
@@ -1015,17 +1002,16 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     uid_t fsuid = current_fsuid().val;
     bool uid_blocked = nm_is_uid_blocked(fsuid);
 
-    if (unlikely(!uid_blocked && (dir_node->flags & NM_NODE_HAS_OPAQUE))) {
-        struct nm_rule *rule;
-        rcu_guard();
-        if ((rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))
-            opaque = true;
-    }
-
-    if (cookie_mode) {
+    if (cur) {
         if (likely(!uid_blocked))
             nm_emit_virtual_children(file, ctx, dir_node, fsuid, true, cur->dedupe, cur);
     } else {
+        if (unlikely(!uid_blocked && (dir_node->flags & NM_NODE_HAS_OPAQUE))) {
+            struct nm_rule *rule;
+            rcu_guard();
+            if ((rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))
+                opaque = true;
+        }
         ret = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
     }
     nm_node_put(dir_node);
@@ -1586,16 +1572,12 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 {
     struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
     struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
-    struct file *real_file = cur ? cur->orig_priv : file->private_data;
-    uid_t fsuid = current_fsuid().val;
-
     if (unlikely(!info)) return -ENODEV;
-    if (cur && cur->index < 0) {
-        file->private_data = cur->orig_priv;
-        kfree(cur);
-        cur = NULL;
-        real_file = file->private_data;
+    struct file *real_file = cur ? cur->orig_priv : file->private_data;
+    if (!cur && real_file && !info->opaque && (!info->node || !rcu_access_pointer(info->node->children))) {
+        return nm_iterate_backing(file, real_file, ctx, real_file->f_op);
     }
+    uid_t fsuid = current_fsuid().val;
     if (cur) {
         if (likely(!nm_is_uid_blocked(fsuid)))
             nm_emit_virtual_children(file, ctx, info->node, fsuid, false, cur->dedupe, cur);
