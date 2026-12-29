@@ -664,7 +664,14 @@ struct nm_proxy_ctx {
     bool stopped;
     bool emitted;
     bool native_view;
+    bool dedupe;
 };
+
+static inline bool nm_stock_dirent_matches(struct nm_node *node)
+{
+    return (node->flags & (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_SAME_TYPE)) ==
+           (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_SAME_TYPE) && node->v_ino == node->stock_ino;
+}
 
 static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
 {
@@ -672,6 +679,12 @@ static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
     if (rule->flags & NM_FLAG_WHITEOUT)
         return !(node->flags & NM_NODE_STOCK_ABSENT);
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->flags || !i || !S_ISREG(i->i_mode);
+}
+
+static inline bool nm_proxy_hides(struct nm_proxy_ctx *proxy, struct nm_node *node, struct nm_rule *rule)
+{
+    return rule && (!proxy->native_view || (nm_rule_needs_readdir(node, rule) &&
+           (!proxy->dedupe || (rule->flags & NM_FLAG_WHITEOUT) || !nm_stock_dirent_matches(node))));
 }
 
 static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, int namelen, loff_t offset, u64 ino, unsigned int d_type)
@@ -688,7 +701,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
                 if ((int)t->len == namelen && !memcmp(name, t->name, t->len)) {
                     rcu_guard();
                     struct nm_rule *rule = nm_select_rule(t->node, proxy->fsuid);
-                    if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(t->node, rule)))) {
+                    if (unlikely(nm_proxy_hides(proxy, t->node, rule))) {
                         proxy->ctx.pos = offset;
                         return NM_ACTOR_CONTINUE;
                     }
@@ -699,7 +712,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
             rcu_guard();
             struct nm_node *node = nm_child_lookup(proxy->dir_node, name, namelen);
             struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
-            if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(node, rule)))) {
+            if (unlikely(nm_proxy_hides(proxy, node, rule))) {
                 proxy->ctx.pos = offset;
                 return NM_ACTOR_CONTINUE;
             }
@@ -749,8 +762,8 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
             struct nm_node *node = entries[id].node;
             struct nm_rule *rule = nm_select_rule(node, fsuid);
             has_more = true;
-            if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && !(dedupe && (node->flags & NM_NODE_STOCK_EXISTS) &&
-               node->v_ino == node->stock_ino) && (!native_view || nm_rule_needs_readdir(node, rule))) {
+            if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && !(dedupe && nm_stock_dirent_matches(node)) &&
+                (!native_view || nm_rule_needs_readdir(node, rule))) {
                 name_len = node->name_len;
                 if (likely(name_len <= NAME_MAX)) {
                     memcpy(name_buf, nm_node_name(node), name_len);
@@ -792,6 +805,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     int needs_proxy_count = dir_node ? READ_ONCE(dir_node->needs_proxy_count) : 0;
     int res = 0;
     bool no_proxy = needs_proxy_count == 0;
+    bool dedupe = !opaque && real_file && native_view && nm_is_native_fs_supported(file_inode(real_file)->i_sb);
 
     if (dir_node && no_proxy && real_file && rcu_access_pointer(dir_node->children)) {
         struct super_block *sb = file_inode(real_file)->i_sb;
@@ -821,10 +835,10 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
-        .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view,
+        .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view, .dedupe = dedupe,
     };
     struct nm_proxy_target *targets = NULL;
-    if (needs_proxy_count > 0) {
+    if (dedupe && needs_proxy_count > 0) {
         if (needs_proxy_count > 1)
             targets = kcalloc(needs_proxy_count, sizeof(*targets), GFP_KERNEL);
         rcu_guard();
@@ -891,7 +905,6 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 
 emit_virtual:
     if (likely(!uid_blocked)) {
-        bool dedupe = no_proxy && !opaque && real_file && native_view;
         struct nm_dir_cursor *cur = nm_dir_cursor_new(file, 0, dedupe);
         if (cur) nm_emit_virtual_children(ctx, dir_node, fsuid, native_view, dedupe, cur);
     }
@@ -2061,9 +2074,7 @@ static inline bool nm_node_needs_proxy(struct nm_node *node, struct nm_rule_arra
 {
     bool known;
     if (!rules) return false;
-    known = (node->flags & NM_NODE_STOCK_ABSENT) ||
-            ((node->flags & NM_NODE_STOCK_EXISTS) && (node->flags & NM_NODE_STOCK_SAME_TYPE) &&
-             node->v_ino == node->stock_ino);
+    known = (node->flags & NM_NODE_STOCK_ABSENT) || nm_stock_dirent_matches(node);
     for (int i = 0; i < rules->count; i++) {
         struct nm_rule *r = &rules->rules[i];
         if (r->flags & NM_FLAG_WHITEOUT) {
