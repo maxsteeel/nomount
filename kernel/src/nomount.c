@@ -846,23 +846,15 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     bool no_proxy = !needs_proxy_count && native_view &&
                     ((sb->s_magic != EXT4_SUPER_MAGIC && sb->s_magic != F2FS_SUPER_MAGIC) || sb_rdonly(sb));
     dedupe = native_view && nm_is_native_fs_supported(sb);
-    if (no_proxy) {
-        loff_t prev_pos = ctx->pos;
-        res = nm_iterate_backing(file, real_file, ctx, fop);
-        if (res < 0) return res;
-        if (immutable) {
-            if (ctx->pos < i_size_read(real_inode)) return res;
-        } else if (ctx->pos != prev_pos) {
-            return res;
-        }
-        goto emit_virtual;
-    }
+    loff_t prev_pos;
+    if (no_proxy) goto iterate_direct;
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
         .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view, .dedupe = dedupe,
     };
     struct nm_proxy_target *targets = NULL;
+    bool skip_proxy = false;
     if (dedupe && needs_proxy_count > 0) {
         if (needs_proxy_count > 1)
             targets = kcalloc(needs_proxy_count, sizeof(*targets), GFP_KERNEL);
@@ -882,6 +874,8 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
                     }
                 }
                 if (fn && fn->name_len > 0 && fn->name_len <= NAME_MAX) {
+                    if (immutable && !nm_proxy_hides(&proxy_ctx, fn, nm_select_rule(fn, fsuid)))
+                        goto iterate_direct;
                     atomic_inc(&fn->refs);
                     proxy_ctx.fast.node = fn;
                     proxy_ctx.fast.name = nm_node_name(fn);
@@ -889,30 +883,37 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
                     proxy_ctx.nr_targets = 1;
                 }
             } else if (targets) {
-                int n = 0;
-                for (u32 i = 0; i < (u32)arr->count && n < needs_proxy_count; i++) {
+                int n = 0; u32 i;
+                bool hides = !immutable;
+                for (i = 0; i < (u32)arr->count; i++) {
                     struct nm_node *cand = nm_entries(arr)[i].node;
                     struct nm_rule_array *rules = rcu_dereference(cand->rules);
                     if (!nm_node_needs_proxy(cand, rules) || cand->name_len <= 0 || cand->name_len > NAME_MAX) continue;
+                    if (n == needs_proxy_count) break;
+                    if (!hides) hides = nm_proxy_hides(&proxy_ctx, cand, nm_select_rule_from_array(rules, fsuid));
                     atomic_inc(&cand->refs);
                     targets[n].node = cand;
                     targets[n].name = nm_node_name(cand);
                     targets[n].len = (u8)cand->name_len;
                     n++;
+                    if (hides && n == needs_proxy_count) break;
                 }
                 proxy_ctx.targets = targets;
                 proxy_ctx.nr_targets = n;
                 proxy_ctx.many = true;
+                /* A partial target list cannot establish that nothing is hidden. */
+                skip_proxy = !hides && n == needs_proxy_count && i == (u32)arr->count;
             }
         }
     }
-    loff_t prev_pos;
+    if (skip_proxy) goto release_targets;
     do {
         prev_pos = proxy_ctx.ctx.pos;
         res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);
         ctx->pos = proxy_ctx.ctx.pos;
     } while (!res && !proxy_ctx.stopped && !proxy_ctx.emitted && ctx->pos != prev_pos &&
              (!immutable || ctx->pos < i_size_read(real_inode)));
+release_targets:
     if (targets) {
         for (int i = 0; i < proxy_ctx.nr_targets; i++)
             nm_node_put(targets[i].node);
@@ -920,7 +921,19 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     } else if (proxy_ctx.nr_targets == 1) {
         nm_node_put(proxy_ctx.fast.node);
     }
+    if (skip_proxy) goto iterate_direct;
     if (res < 0 || proxy_ctx.stopped) return res;
+    if (immutable) {
+        if (ctx->pos < i_size_read(real_inode)) return res;
+    } else if (ctx->pos != prev_pos) {
+        return res;
+    }
+    goto emit_virtual;
+
+iterate_direct:
+    prev_pos = ctx->pos;
+    res = nm_iterate_backing(file, real_file, ctx, fop);
+    if (res < 0) return res;
     if (immutable) {
         if (ctx->pos < i_size_read(real_inode)) return res;
     } else if (ctx->pos != prev_pos) {
