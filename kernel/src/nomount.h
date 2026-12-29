@@ -355,6 +355,16 @@ struct nm_del_hdr {
 # define __no_sanitize_undefined
 #endif
 
+#ifdef __has_attribute
+#if __has_attribute(uninitialized)
+#define _uninitialized __attribute__((uninitialized))
+#endif
+#endif
+
+#ifndef _uninitialized
+#define _uninitialized
+#endif
+
 #ifndef DCACHE_DONTCACHE
 # define DCACHE_DONTCACHE 0
 #endif

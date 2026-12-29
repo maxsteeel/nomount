@@ -47,11 +47,10 @@ static __always_inline bool nm_is_isolated_uid_blocked(uid_t target_uid)
     return false;
 }
 
-static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
+static __always_inline bool nm_check_uid_blocked_rcu(uid_t target_uid)
 {
     struct nm_uid_array *arr;
 
-    if (likely(!nm_uid_check_live())) return false;
     if (nm_is_isolated_uid_blocked(target_uid)) return true;
 
     if (!(arr = rcu_dereference(nm_uids))) return false;
@@ -62,6 +61,11 @@ static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
         }
     }
     return false;
+}
+
+static __always_inline bool nm_is_uid_blocked_rcu(uid_t target_uid)
+{
+    return nm_uid_check_live() && nm_check_uid_blocked_rcu(target_uid);
 }
 
 static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
@@ -95,9 +99,8 @@ static bool nm_rules_overlap(const struct nm_rule *a, const struct nm_rule *b)
     return !(b->deny_start && b->deny_start <= lo && b->deny_end >= hi);
 }
 
-static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
+static struct nm_rule *nm_select_rule_from_array(struct nm_rule_array *arr, unsigned int uid)
 {
-    struct nm_rule_array *arr = rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex));
     struct nm_rule *fallback = NULL;
     if (!arr) return NULL;
     if (!arr->uid_count) return arr->rules;
@@ -115,15 +118,16 @@ static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
     return fallback;
 }
 
-static struct nm_node *nm_find_child_h(struct nm_node *parent, const char *name, size_t len, u32 hash)
+static inline struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
 {
-    struct nm_child_array *children;
-    struct nm_child *entries;
+    return nm_select_rule_from_array(rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex)), uid);
+}
+
+static struct nm_node *nm_find_child_h(struct nm_child_array *children, const char *name, size_t len, u32 hash)
+{
+    struct nm_child *entries = nm_entries(children);
     u32 bucket, i;
 
-    if (!parent || !(children = rcu_dereference_check(parent->children, lockdep_is_held(&nm_mutex))))
-        return NULL;
-    entries = nm_entries(children);
     if (!children->bucket_slots) {
         for (i = 0; i < children->count; i++)
             if (nm_child_matches(entries[i].node, name, len))
@@ -139,7 +143,11 @@ static struct nm_node *nm_find_child_h(struct nm_node *parent, const char *name,
 
 static struct nm_node *nm_find_child(struct nm_node *parent, const char *name, size_t len)
 {
-    return nm_find_child_h(parent, name, len, nm_name_hash(name, len));
+    struct nm_child_array *arr;
+
+    if (!parent || !(arr = rcu_dereference_check(parent->children, lockdep_is_held(&nm_mutex))))
+        return NULL;
+    return nm_find_child_h(arr, name, len, arr->bucket_slots ? nm_name_hash(name, len) : 0);
 }
 
 static struct nm_node *nm_child_lookup(struct nm_node *parent, const char *name, size_t len)
@@ -150,17 +158,31 @@ static struct nm_node *nm_child_lookup(struct nm_node *parent, const char *name,
     if (!parent)
         return NULL;
     arr = rcu_dereference(parent->children);
-    if (!arr || !nm_child_bloom_maybe(arr, name, len, &hash))
+    if (!arr || (arr->bucket_slots && !nm_child_bloom_maybe(arr, name, len, &hash)))
         return NULL;
-    return nm_find_child_h(parent, name, len, hash);
+    return nm_find_child_h(arr, name, len, hash);
 }
 
-static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct nm_rule_info *out)
+static bool nm_resolve_rule_from_node(struct nm_node *node, struct nm_rule_info *out, bool *uid_blocked)
 {
-    struct nm_rule *rule = nm_select_rule(node, fsuid);
+    struct nm_rule_array *arr = rcu_dereference(node->rules);
+    struct nm_rule *rule;
+    uid_t fsuid = 0;
+
+    if (unlikely(nm_uid_check_live())) {
+        fsuid = current_fsuid().val;
+        if (nm_check_uid_blocked_rcu(fsuid)) {
+            if (uid_blocked) *uid_blocked = true;
+            return false;
+        }
+    } else if (arr && arr->uid_count) {
+        fsuid = current_fsuid().val;
+    }
+    rule = nm_select_rule_from_array(arr, fsuid);
     if (!rule) return false;
 
     out->flags = rule->flags;
+    out->backing_child = false;
     out->v_ino = node->v_ino;
     out->r_path = rule->r_path;
     out->key = (unsigned long)node;
@@ -919,7 +941,7 @@ emit_virtual:
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
-    struct nm_rule_info rule_info = {0};
+    struct nm_rule_info rule_info _uninitialized;
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
     bool found = false, has_node = false, sb_pseudo = false;
@@ -932,10 +954,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         struct nm_node *dir_node = rcu_dereference(nm_iop->node);
         struct nm_node *node = nm_child_lookup(dir_node, dentry->d_name.name, dentry->d_name.len);
         has_node = node != NULL;
-        if (has_node) {
-            uid_t fsuid = current_fsuid().val;
-            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
-        }
+        if (has_node) found = nm_resolve_rule_from_node(node, &rule_info, NULL);
     }
     rcu_read_unlock();
 
@@ -1587,29 +1606,23 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     struct nm_inode_info *info = dir->i_private;
-    struct nm_rule_info rule_info = {0};
+    struct nm_rule_info rule_info _uninitialized;
     struct inode *r_dir;
     struct nm_node *node;
-    uid_t fsuid;
-    bool uid_blocked = false, found = false, have_uid = false;
+    bool uid_blocked = false, found = false;
 
     if (unlikely(!info))
         goto negative_dentry;
 
     rcu_read_lock();
     node = nm_child_lookup(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
-    if (node) {
-        uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
-        have_uid = true;
-        if (!uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
-    }
+    if (node) found = nm_resolve_rule_from_node(node, &rule_info, &uid_blocked);
+    else if (info->opaque && unlikely(nm_uid_check_live()))
+        uid_blocked = nm_check_uid_blocked_rcu(current_fsuid().val);
     rcu_read_unlock();
     if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
 
-    if (info->opaque) {
-        if (!have_uid) uid_blocked = nm_is_uid_blocked(current_fsuid().val);
-        if (!uid_blocked) goto negative_dentry;
-    }
+    if (info->opaque && !uid_blocked) goto negative_dentry;
 
     if (!info->r_path.dentry)
         goto negative_dentry;
