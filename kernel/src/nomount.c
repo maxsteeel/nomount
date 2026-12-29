@@ -511,6 +511,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     struct nm_inode_info *info = NULL;
     struct inode *inode;
     struct dentry *res = ERR_PTR(rule_info->backing_child ? -ENOMEM : -ENODATA);
+    bool private_dir = rule_info->backing_child && S_ISDIR(d_inode(rule_info->r_path.dentry)->i_mode);
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
@@ -520,18 +521,23 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         if (err) { res = ERR_PTR(err); goto out; }
     }
 
-    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
+    if (private_dir) inode = new_inode(dir->i_sb);
+    else inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
-    if (nm_inode_is_new(inode)) {
-        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
+    if (private_dir || nm_inode_is_new(inode)) {
+        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) {
+            if (private_dir) iput(inode);
+            else iget_failed(inode);
+            goto out;
+        }
         *info = (struct nm_inode_info){
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
             .backing_child = rule_info->backing_child,
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
-        unlock_new_inode(inode);
+        if (!private_dir) unlock_new_inode(inode);
     }
     res = d_splice_alias(inode, dentry);
     if (!IS_ERR(res))
