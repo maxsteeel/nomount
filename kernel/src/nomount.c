@@ -645,9 +645,7 @@ static inline struct nm_dir_cursor *nm_dir_cursor_of(struct file *file)
 
 static struct nm_dir_cursor *nm_dir_cursor_new(struct file *file, s32 index, bool dedupe)
 {
-    struct nm_dir_cursor *cur = nm_dir_cursor_of(file);
-    if (cur) return cur;
-    cur = kmalloc(sizeof(*cur), GFP_KERNEL);
+    struct nm_dir_cursor *cur = kmalloc(sizeof(*cur), GFP_KERNEL);
     if (!cur) return NULL;
     cur->magic = NM_CURSOR_MAGIC;
     cur->index = index;
@@ -770,42 +768,46 @@ static inline unsigned char nm_mode_to_dtype(umode_t mode)
 	}
 }
 
-static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_node *dir_node, uid_t fsuid,
+static inline void nm_emit_virtual_children(struct file *file, struct dir_context *ctx, struct nm_node *dir_node, uid_t fsuid,
                                             bool native_view, bool dedupe, struct nm_dir_cursor *cur)
 {
     if (unlikely(!dir_node)) return;
 
-    char name_buf[NAME_MAX + 1];
+    char name_buf[NAME_MAX + 1] _uninitialized;
     u32 id = cur && cur->index > 0 ? (u32)cur->index : 0;
     for (;; id++) {
         int name_len = 0;
         unsigned long v_ino = 0;
         unsigned char d_type = DT_UNKNOWN;
-        bool do_emit = false, has_more = false;
+        bool do_emit = false;
 
         rcu_read_lock();
         struct nm_child_array *array = rcu_dereference(dir_node->children);
-        if (array && id < (u32)array->count) {
+        if (array) {
             struct nm_child *entries = nm_entries(array);
-            struct nm_node *node = entries[id].node;
-            struct nm_rule *rule = nm_select_rule(node, fsuid);
-            has_more = true;
-            if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && !(dedupe && nm_stock_dirent_matches(node)) &&
-                (!native_view || nm_rule_needs_readdir(node, rule))) {
+            for (; id < (u32)array->count; id++) {
+                struct nm_node *node = entries[id].node;
+                struct nm_rule *rule = nm_select_rule(node, fsuid);
+                if (!rule || (rule->flags & NM_FLAG_WHITEOUT) || (dedupe && nm_stock_dirent_matches(node)) ||
+                    (native_view && !nm_rule_needs_readdir(node, rule))) continue;
                 name_len = node->name_len;
                 if (likely(name_len <= NAME_MAX)) {
                     memcpy(name_buf, nm_node_name(node), name_len);
                     v_ino = node->v_ino;
                     d_type = rule->d_type;
                     do_emit = true;
+                    break;
                 }
             }
         }
         rcu_read_unlock();
-        if (!has_more) { ctx->pos = (loff_t)id + 1; break; }
-
+        if (!do_emit) {
+            if (cur) ctx->pos = (loff_t)id + 1;
+            break;
+        }
+        if (!cur && !(cur = nm_dir_cursor_new(file, id, dedupe))) return;
         ctx->pos = (loff_t)(id + 1);
-        if (do_emit && unlikely(!dir_emit(ctx, name_buf, name_len, v_ino, d_type))) break;
+        if (unlikely(!dir_emit(ctx, name_buf, name_len, v_ino, d_type))) break;
     }
     if (cur) cur->index = (s32)id;
 }
@@ -932,10 +934,8 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     }
 
 emit_virtual:
-    if (likely(!uid_blocked)) {
-        struct nm_dir_cursor *cur = nm_dir_cursor_new(file, 0, dedupe);
-        if (cur) nm_emit_virtual_children(ctx, dir_node, fsuid, native_view, dedupe, cur);
-    }
+    if (likely(!uid_blocked))
+        nm_emit_virtual_children(file, ctx, dir_node, fsuid, native_view, dedupe, NULL);
     return res;
 }
 
@@ -1024,7 +1024,7 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
 
     if (cookie_mode) {
         if (likely(!uid_blocked))
-            nm_emit_virtual_children(ctx, dir_node, fsuid, true, cur->dedupe, cur);
+            nm_emit_virtual_children(file, ctx, dir_node, fsuid, true, cur->dedupe, cur);
     } else {
         ret = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque, fsuid, uid_blocked);
     }
@@ -1598,7 +1598,7 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
     }
     if (cur) {
         if (likely(!nm_is_uid_blocked(fsuid)))
-            nm_emit_virtual_children(ctx, info->node, fsuid, false, cur->dedupe, cur);
+            nm_emit_virtual_children(file, ctx, info->node, fsuid, false, cur->dedupe, cur);
         return 0;
     }
     return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->node, false, info->opaque,
