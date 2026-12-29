@@ -57,7 +57,7 @@
 #define NM_NODE_HT_BITS 10
 static struct nm_uid_array __rcu *nm_uids = NULL;
 static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
-static DEFINE_MUTEX(nm_mutex);
+static struct mutex nm_mutex;
 static LIST_HEAD(nm_sb_list);
 static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
