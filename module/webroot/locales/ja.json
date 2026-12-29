@@ -88,6 +88,6 @@
   "dump_done": "logcat にルールを出力しました",
   "dump_failed": "ルールの出力に失敗しました",
   "modules_external": "外部モジュール",
-  "expressive_palette": "Use expressive palette",
-  "expressive_palette_desc": "Use vibrant colors. Turn off for a more neutral look."
+  "expressive_palette": "鮮やかな配色を使用",
+  "expressive_palette_desc": "鮮やかな色にします。この設定を無効にすると、落ち着いた配色になります。"
 }
