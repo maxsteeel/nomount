@@ -279,11 +279,37 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
     if (likely(d == READ_ONCE(rule->r_path.dentry)))
-        return true;
+        return nm_inode_matches_attrs(inode, r_inode);
     if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
               d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;
     return nm_inode_matches_attrs(inode, r_inode);
+}
+
+static bool nm_dir_binding_matches_rule(struct inode *inode, struct nm_inode_info *info,
+                                        const struct nm_rule *rule, const struct nm_node *node)
+{
+    struct dentry *d, *rd;
+    bool match = false;
+
+    if (!info || info->node != node || info->opaque != !!(rule->flags & NM_FLAG_OPAQUE) ||
+        (info->r_inode && !READ_ONCE(info->r_inode->i_nlink))) return false;
+    if (!path_equal(&info->r_path, &rule->r_path)) {
+        d = info->r_path.dentry;
+        rd = rule->r_path.dentry;
+        if (!d || !rd || info->r_path.mnt != rule->r_path.mnt || d_mountpoint(d) ||
+            (READ_ONCE(d->d_flags) & DCACHE_OP_REVALIDATE)) return false;
+        spin_lock(&rd->d_lock);
+        /* Don't wait on a second d_lock: rename may take them in reverse order. */
+        if ((!d_inode(rd) || !READ_ONCE(d_inode(rd)->i_nlink)) && spin_trylock(&d->d_lock)) {
+            match = !d_unhashed(d) && d->d_parent == rd->d_parent &&
+                    d->d_name.len == rd->d_name.len && !memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len);
+            spin_unlock(&d->d_lock);
+        }
+        spin_unlock(&rd->d_lock);
+        if (!match) return false;
+    }
+    return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
 /** RCU node/inode lifecycle **/
@@ -429,7 +455,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
             has_rule = true;
             if (rule->flags & NM_FLAG_WHITEOUT) whiteout = true;
             else if (inode && nm_inode_is_virtual(inode)) {
-                if (rule->flags & NM_FLAG_IS_DIR) match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
+                if (rule->flags & NM_FLAG_IS_DIR)
+                    match_rule = nm_dir_binding_matches_rule(inode, bound, rule, node);
                 else match_rule = nm_binding_matches_rule(inode, rule);
             }
         }
