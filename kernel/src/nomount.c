@@ -1361,8 +1361,12 @@ fill:
 #endif
 #ifdef NM_HAS_GETATTR_REQUEST_MASK
     if (immutable) {
+#ifdef NM_HAS_KSTAT_ATTRIBUTES
         stat->attributes |= STATX_ATTR_IMMUTABLE;
+#endif
+#ifdef NM_HAS_KSTAT_ATTRIBUTES_MASK
         stat->attributes_mask |= (STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
+#endif
     }
 #endif
     return 0;

@@ -29,6 +29,14 @@ ifeq ($(shell grep -qE 'vfs_getattr_nosec([^;]*,){3}' $(srctree)/include/linux/f
 ccflags-y += -DNM_HAS_GETATTR_REQUEST_MASK
 endif
 
+# struct kstat attribute fields may be partially backported.
+ifeq ($(shell grep -qE '\battributes;' $(srctree)/include/linux/stat.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_KSTAT_ATTRIBUTES
+endif
+ifeq ($(shell grep -qE '\battributes_mask;' $(srctree)/include/linux/stat.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_KSTAT_ATTRIBUTES_MASK
+endif
+
 # Some downstream kernels remove ->iterate from file_operations while
 # keeping an older LINUX_VERSION_CODE. Detect the field signature directly.
 ifeq ($(shell grep -w iterate $(srctree)/include/linux/fs.h 2>/dev/null | grep -q dir_context && echo 1 || echo 0),1)
