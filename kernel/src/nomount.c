@@ -1404,6 +1404,20 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
+static void nm_sync_inode_bytes(struct inode *v_inode, struct inode *r_inode)
+{
+    loff_t bytes;
+
+    if (likely(READ_ONCE(v_inode->i_blocks) == READ_ONCE(r_inode->i_blocks) &&
+               READ_ONCE(v_inode->i_bytes) == READ_ONCE(r_inode->i_bytes)))
+        return;
+
+    bytes = inode_get_bytes(r_inode);
+    spin_lock(&v_inode->i_lock);
+    inode_set_bytes(v_inode, bytes);
+    spin_unlock(&v_inode->i_lock);
+}
+
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1420,7 +1434,10 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 
     if (unlikely(!info)) return -EIO;
     if (nm_is_immutable_fs(v_inode->i_sb)) { immutable = true; goto fill; }
-    if (unlikely(!(r_inode = info->r_inode) || !r_inode->i_nlink || !r_inode->i_op || !r_inode->i_op->getattr)) goto fill;
+    if (unlikely(!(r_inode = info->r_inode) || !r_inode->i_nlink)) goto fill;
+    if (S_ISREG(v_inode->i_mode)) nm_sync_inode_size(v_inode, r_inode);
+    nm_sync_inode_bytes(v_inode, r_inode);
+    if (!r_inode->i_op || !r_inode->i_op->getattr) goto fill;
 
 #ifndef NM_HAS_GETATTR_REQUEST_MASK
     res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
@@ -1442,6 +1459,8 @@ fill:
 #endif
     if (immutable && (r_inode = info->r_inode) && READ_ONCE(r_inode->i_nlink) &&
         !nm_is_immutable_fs(r_inode->i_sb)) {
+        if (S_ISREG(v_inode->i_mode)) nm_sync_inode_size(v_inode, r_inode);
+        nm_sync_inode_bytes(v_inode, r_inode);
         stat->size = i_size_read(r_inode);
         stat->blocks = READ_ONCE(r_inode->i_blocks);
     }
