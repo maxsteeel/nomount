@@ -199,10 +199,6 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
         set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
-        if (!nm_is_immutable_fs(inode->i_sb))
-            nm_sync_inode_times(inode, r_inode);
-        else if (inode->i_sb->s_root)
-            nm_sync_inode_times(inode, d_backing_inode(inode->i_sb->s_root));
         inode->i_mapping = r_inode->i_mapping;
         inode->i_generation = r_inode->i_generation;
         inode->i_op = (!S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
@@ -226,6 +222,11 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_fop = &nm_dir_fops;
         inode->i_flags |= S_PRIVATE;
     }
+
+    if (nm_is_immutable_fs(inode->i_sb) && inode->i_sb->s_root)
+        nm_sync_inode_times(inode, d_backing_inode(inode->i_sb->s_root));
+    else
+        nm_sync_inode_times(inode, r_inode);
 
     info->r_inode = r_inode;
     inode->i_ino = v_ino;
@@ -1392,6 +1393,11 @@ fill:
 #else
     generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
+    if (immutable && (r_inode = info->r_inode) && READ_ONCE(r_inode->i_nlink) &&
+        !nm_is_immutable_fs(r_inode->i_sb)) {
+        stat->size = i_size_read(r_inode);
+        stat->blocks = READ_ONCE(r_inode->i_blocks);
+    }
 #ifdef NM_HAS_GETATTR_REQUEST_MASK
     if (immutable) {
 #ifdef NM_HAS_KSTAT_ATTRIBUTES

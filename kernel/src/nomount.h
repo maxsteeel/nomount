@@ -381,22 +381,21 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
-    if (!r_inode) return;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    v_inode->i_atime_sec = r_inode->i_atime_sec;
-    v_inode->i_atime_nsec = r_inode->i_atime_nsec;
-    v_inode->i_mtime_sec = r_inode->i_mtime_sec;
-    v_inode->i_mtime_nsec = r_inode->i_mtime_nsec;
-    v_inode->i_ctime_sec = r_inode->i_ctime_sec;
-    v_inode->i_ctime_nsec = r_inode->i_ctime_nsec;
+    v_inode->i_atime_sec = r_inode ? r_inode->i_atime_sec : 0;
+    v_inode->i_atime_nsec = r_inode ? r_inode->i_atime_nsec : 0;
+    v_inode->i_mtime_sec = r_inode ? r_inode->i_mtime_sec : 0;
+    v_inode->i_mtime_nsec = r_inode ? r_inode->i_mtime_nsec : 0;
+    v_inode->i_ctime_sec = r_inode ? r_inode->i_ctime_sec : 0;
+    v_inode->i_ctime_nsec = r_inode ? r_inode->i_ctime_nsec : 0;
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-    v_inode->i_atime = r_inode->i_atime;
-    v_inode->i_mtime = r_inode->i_mtime;
-    inode_set_ctime_to_ts(v_inode, inode_get_ctime(r_inode));
+    v_inode->i_atime = r_inode ? r_inode->i_atime : (struct timespec64){0};
+    v_inode->i_mtime = r_inode ? r_inode->i_mtime : (struct timespec64){0};
+    inode_set_ctime_to_ts(v_inode, r_inode ? inode_get_ctime(r_inode) : (struct timespec64){0});
 #else
-    v_inode->i_atime = r_inode->i_atime;
-    v_inode->i_mtime = r_inode->i_mtime;
-    v_inode->i_ctime = r_inode->i_ctime;
+    v_inode->i_atime = r_inode ? r_inode->i_atime : (typeof(v_inode->i_atime)){0};
+    v_inode->i_mtime = r_inode ? r_inode->i_mtime : (typeof(v_inode->i_mtime)){0};
+    v_inode->i_ctime = r_inode ? r_inode->i_ctime : (typeof(v_inode->i_ctime)){0};
 #endif
 }
 
