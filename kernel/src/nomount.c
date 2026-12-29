@@ -186,6 +186,10 @@ static void nm_init_inode_secctx(struct inode *inode, struct inode *r_inode)
 }
 
 /** Inode initialization **/
+#ifdef CONFIG_LOCKDEP
+static struct lock_class_key nm_virtual_dir_lock_key;
+#endif
+
 static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *info, unsigned long v_ino)
 {
     struct inode *r_inode = info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
@@ -565,6 +569,10 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
             .backing_child = rule_info->backing_child,
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
+#ifdef CONFIG_LOCKDEP
+        if (S_ISDIR(inode->i_mode))
+            lockdep_set_class(&inode->i_rwsem, &nm_virtual_dir_lock_key);
+#endif
         if (!private_dir) unlock_new_inode(inode);
     }
     res = d_splice_alias(inode, dentry);
@@ -759,6 +767,22 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
     if (cur) cur->index = (s32)id;
 }
 
+static int nm_iterate_backing(struct file *file, struct file *real_file, struct dir_context *ctx,
+                              const struct file_operations *fop)
+{
+    struct inode *inode = file_inode(real_file);
+    bool shared = fop->iterate_shared != NULL;
+    int ret;
+
+    if (file == real_file) return nm_call_iterate(file, ctx, fop);
+    if (shared) inode_lock_shared(inode);
+    else inode_lock(inode);
+    ret = IS_DEADDIR(inode) ? -ENOENT : nm_call_iterate(real_file, ctx, fop);
+    if (shared) inode_unlock_shared(inode);
+    else inode_unlock(inode);
+    return ret;
+}
+
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
                            struct nm_node *dir_node, bool native_view, bool opaque, uid_t fsuid, bool uid_blocked)
 {
@@ -779,11 +803,11 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         goto emit_virtual;
     }
     if (unlikely(uid_blocked || !dir_node))
-        return nm_call_iterate(real_file, ctx, fop);
+        return nm_iterate_backing(file, real_file, ctx, fop);
 
     if (no_proxy) {
         loff_t prev_pos = ctx->pos;
-        res = nm_call_iterate(real_file, ctx, fop);
+        res = nm_iterate_backing(file, real_file, ctx, fop);
         if (res < 0) return res;
         if (nm_is_immutable_fs(file_inode(real_file)->i_sb)) {
             if (ctx->pos < i_size_read(file_inode(real_file))) return res;
@@ -842,7 +866,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         }
     }
     loff_t prev_pos = ctx->pos;
-    res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
+    res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
     if (targets) {
         for (int i = 0; i < proxy_ctx.nr_targets; i++)
