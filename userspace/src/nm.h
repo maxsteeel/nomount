@@ -73,7 +73,7 @@ struct nm_key_payload {
 
 #define NM_MAX_PAYLOAD     (1024 * 1024)
 #define NM_LIST_START      (64 * 1024)
-#define NM_FLUSH_THRESHOLD (64 * 1024)
+#define NM_FLUSH_THRESHOLD (NM_MAX_PAYLOAD - sizeof(struct nm_payload))
 
 enum { NM_MULTIPAGE_UNKNOWN, NM_MULTIPAGE_SUPPORTED, NM_MULTIPAGE_UNSUPPORTED };
 
@@ -161,6 +161,11 @@ struct nm_walk {
     size_t root_len;
     int has_injectable;
     int retry;
+    int retry_only;
+    int retry_full;
+    char **retry_paths;
+    int nretry;
+    int retry_cap;
     int error;
     const char *targets;
     char path[PATH_MAX];
@@ -493,7 +498,7 @@ static int nm_enable_multipage(struct nm_payload *payload) {
         int status = payload->status;
 
         payload->cmd = NM_CMD_GET_VERSION;
-        int rc = nm_send_payload(payload, NM_LIST_START);
+        int rc = nm_send_payload(payload, sizeof(*payload) + 1);
         workspace->multipage = rc ? NM_MULTIPAGE_UNSUPPORTED : NM_MULTIPAGE_SUPPORTED;
         workspace->payload_size = rc ? sizeof(*payload) : NM_MAX_PAYLOAD;
         payload->cmd = cmd;
@@ -517,16 +522,19 @@ static size_t nm_buffer_capacity(struct nm_payload *payload) {
 
 /* --- module walk helpers --- */
 
-static const char *const nm_partitions[] = {
-    "vendor", "system_ext", "product", "odm", "apex",
-    "oem", "optics", "prism", "mi_ext", NULL,
-};
-
 static int nm_is_partition(const char *p, size_t len) {
-    for (int i = 0; nm_partitions[i]; i++) {
-        if (strlen(nm_partitions[i]) == len && !memcmp(p, nm_partitions[i], len)) return 1;
+    if (len > 3 && !memcmp(p, "my_", 3)) return 1;
+    switch (len) {
+    case 3: return (p[0] == 'o' && p[1] == 'd' && p[2] == 'm') ||
+                   (p[0] == 'o' && p[1] == 'e' && p[2] == 'm');
+    case 4: return !memcmp(p, "apex", 4);
+    case 5: return !memcmp(p, "prism", 5);
+    case 6: return !memcmp(p, "vendor", 6) || !memcmp(p, "optics", 6) ||
+                   !memcmp(p, "mi_ext", 6);
+    case 7: return !memcmp(p, "product", 7);
+    case 10: return !memcmp(p, "system_ext", 10);
     }
-    return len > 3 && !memcmp(p, "my_", 3);
+    return 0;
 }
 
 static const char *nm_vpath(const struct nm_walk *ctx) {
@@ -582,7 +590,6 @@ static int nm_flush_rules(struct nm_payload *p) {
     size_t total = sizeof(*p) + (p->data_size > sizeof(p->buffer) ? p->data_size : 0);
     int error = nm_send_payload(p, total);
     p->arg1 = p->data_size = 0;
-    if (!error) nm_enable_multipage(p);
     return error;
 }
 
@@ -639,6 +646,7 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
         if (!p->data_size) return -E2BIG;
         int rc = nm_flush_rules(p);
         if (!error) error = rc;
+        if (!rc) nm_enable_multipage(p);
     }
 }
 
@@ -844,11 +852,38 @@ static int nm_dir_flags(int fd, int has_remove, int has_replace, int has_content
     return has_content ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
 
+static int nm_walk_add_retry(struct nm_walk *ctx)
+{
+    if (ctx->nretry == ctx->retry_cap) {
+        int cap = ctx->retry_cap ? ctx->retry_cap * 2 : 4;
+        char **paths = realloc(ctx->retry_paths, (size_t)cap * sizeof(*paths));
+        if (!paths) return -ENOMEM;
+        ctx->retry_paths = paths;
+        ctx->retry_cap = cap;
+    }
+    char *path = nm_strdup(ctx->path);
+    if (!path) return -ENOMEM;
+    ctx->retry_paths[ctx->nretry++] = path;
+    return 0;
+}
+
+static int nm_retry_prefix(const struct nm_walk *ctx, const char *path, size_t len)
+{
+    for (int i = 0; i < ctx->nretry; i++) {
+        const char *p = ctx->retry_paths[i];
+        if (!strncmp(path, p, len) && (!p[len] || p[len] == '/')) return 1;
+    }
+    return 0;
+}
+
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
                            unsigned char type, const struct nm_ancestor *parent) {
     struct nm_scan scan = { 0 };
     struct stat st;
     int rc = 0;
+    int resolved_link = 0;
+    if (ctx->retry_only && !ctx->retry_full &&
+        !nm_retry_prefix(ctx, ctx->path, strlen(ctx->path))) return 0;
     if (type == DT_UNKNOWN) {
         if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW)) return -errno;
         type = st.st_mode >> 12;
@@ -858,9 +893,13 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             if (errno != ENOENT && errno != ENOTDIR) return -errno;
             /* The target may be a rule still queued in this batch. */
             ctx->retry = 1;
+            if (!ctx->retry_only && ctx->payload &&
+                ctx->payload->cmd == NM_CMD_ADD_RULE && !ctx->catalog)
+                return nm_walk_add_retry(ctx);
             return 0;
         }
         type = st.st_mode >> 12;
+        resolved_link = 1;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
     }
@@ -870,8 +909,13 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         else if (type == DT_REG && !ctx->catalog) nm_emit(ctx, 0);
         return 0;
     }
+    int saved_retry_full = ctx->retry_full;
+    if (resolved_link && ctx->retry_only) ctx->retry_full = 1;
     DIR *d = nm_open_dir(parent_fd, name);
-    if (!d) return -errno;
+    if (!d) {
+        ctx->retry_full = saved_retry_full;
+        return -errno;
+    }
     if (fstat(dirfd(d), &st)) { rc = -errno; goto done; }
     struct nm_ancestor here = { parent, st.st_dev, st.st_ino };
     for (const struct nm_ancestor *a = parent; a; a = a->parent)
@@ -879,10 +923,13 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     unsigned cmd = ctx->payload ? ctx->payload->cmd : NM_CMD_UNSPEC;
     int has_remove = 0, has_replace = 0;
     if ((rc = nm_scan_dir(d, &scan, &has_remove, &has_replace))) goto done;
-    int flags = nm_dir_flags(dirfd(d), has_remove, has_replace, scan.count > 0, cmd != NM_CMD_DEL_RULE);
-    if (flags < 0) { rc = flags; goto done; }
-    if (flags) nm_emit(ctx, flags);
-    if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
+    int flags = 0;
+    if (!ctx->retry_only || ctx->retry_full) {
+        flags = nm_dir_flags(dirfd(d), has_remove, has_replace, scan.count > 0, cmd != NM_CMD_DEL_RULE);
+        if (flags < 0) { rc = flags; goto done; }
+        if (flags) nm_emit(ctx, flags);
+        if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
+    }
     size_t len = strlen(ctx->path);
     const char *entry = scan.names;
     for (unsigned int i = 0; i < scan.count; i++, entry += strlen(entry) + 1) {
@@ -901,24 +948,41 @@ done:
     free(scan.names);
     free(scan.types);
     closedir(d);
+    ctx->retry_full = saved_retry_full;
     return rc;
+}
+
+static int nm_has_partition(DIR *d, const char *part)
+{
+    if (!d) return 1;
+    rewinddir(d);
+    errno = 0;
+    for (;;) {
+        struct dirent *e = readdir(d);
+        if (!e) return errno ? 1 : 0;
+        if (!strcmp(e->d_name, part)) return 1;
+    }
 }
 
 static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
     char part[PATH_MAX];
     int rc;
+    DIR *root = opendir(ctx->path);
     ctx->targets = targets;
     while ((rc = nm_next_partition(&targets, part)) > 0) {
-        if ((rc = nm_check_partition(ctx->path, part)) < 0) return rc;
+        if (!nm_has_partition(root, part)) continue;
+        if ((rc = nm_check_partition(ctx->path, part)) < 0) goto out;
         if (!rc) continue;
         ctx->has_injectable = 1;
         if (!ctx->payload && !ctx->catalog) continue;
         rc = nm_path_join(ctx->path + ctx->root_len, sizeof(ctx->path) - ctx->root_len, "", part);
-        if (rc) return rc;
-        rc = nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
+        if (rc) goto out;
+        rc = nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_DIR, NULL);
         ctx->path[ctx->root_len] = '\0';
-        if (rc) return rc;
+        if (rc) goto out;
     }
+out:
+    if (root) closedir(root);
     return rc;
 }
 
@@ -926,14 +990,20 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
 
 static void nm_kmsg(const char *prio, const char *msg, const char *arg)
 {
-    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    write_strn(fd, prio, strlen(prio));
-    write_strn(fd, "nomount: ", 9);
-    write_strn(fd, msg, strlen(msg));
-    if (arg) write_strn(fd, arg, strlen(arg));
-    write_strn(fd, "\n", 1);
-    close(fd);
+    static int fd = -1;
+    char buffer[512];
+    struct nm_output out = { buffer, 0, fd };
+    if (fd < 0) {
+        fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        out.fd = fd;
+    }
+    list_print_str(&out, prio);
+    list_print_literal(&out, "nomount: ");
+    list_print_str(&out, msg);
+    if (arg) list_print_str(&out, arg);
+    list_print_literal(&out, "\n");
+    list_flush(&out);
 }
 
 static int nm_module_skip_reason(const char *mod_path, const char *mod_name)
@@ -961,6 +1031,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             int flush, queue, dup;
             payload->arg1 = payload->data_size = 0;
             ctx.retry = 0;
+            ctx.retry_only = pass;
+            ctx.retry_full = 0;
             ctx.error = 0;
             rc = nm_walk_partitions(&ctx, targets);
             if (rc) break;
@@ -974,6 +1046,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             if (rc || !is_load || !ctx.retry || pass) break;
         }
     } else if (!rc) rc = -ENOTDIR;
+    for (int i = 0; i < ctx.nretry; i++) free(ctx.retry_paths[i]);
+    free(ctx.retry_paths);
     return rc;
 }
 
