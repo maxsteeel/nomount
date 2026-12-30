@@ -2634,7 +2634,7 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
 }
 
 /** Virtual topology generation **/
-static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid)
+static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid, bool *dropped)
 {
     struct nm_node *anc, *child = target, *parent;
     struct hlist_node *h_tmp;
@@ -2668,8 +2668,10 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
                 nm_prepare_native_file(child, parent, &parent->pinned_path, name);
                 if (!(err = nm_hijack_dir_ops(parent, d_backing_inode(parent->pinned_path.dentry))) &&
-                    !(err = nm_inject_child_locked(parent, child, name, name_len)))
+                    !(err = nm_inject_child_locked(parent, child, name, name_len))) {
                     nm_drop_child_dentry(parent->pinned_path.dentry, name, name_len);
+                    *dropped = true;
+                }
                 break;
             }
 
@@ -2689,8 +2691,10 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 break;
             }
 
-            if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor)
+            if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor) {
                 nm_drop_child_dentry(anchor.dentry, name, name_len);
+                *dropped = true;
+            }
             if (have_anchor) path_put(&anchor);
             break;
         }
@@ -2743,6 +2747,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                     hash_add(nm_nodes_ht, &anchor->ht_node, anchor->path_hash);
                 }
                 nm_drop_child_dentry(path.dentry, name, name_len);
+                *dropped = true;
             }
             if (anchor && (!anchor_fresh || err)) nm_node_put(anchor);
             path_put(&path);
@@ -2803,7 +2808,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     struct nm_node *node;
     struct nm_rule_array *old, *array;
     int pos = 0, count, new_count, err = 0, j = 0;
-    bool fresh, attach_parent, replace = false;
+    bool fresh, attach_parent, replace = false, dropped = false;
 
     if (READ_ONCE(nm_shutdown_released))
         return -ESHUTDOWN;
@@ -2877,7 +2882,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (attach_parent) {
         rcu_assign_pointer(node->rules, array);
-        if ((err = nm_generate_virtual_topology(node, uid))) {
+        if ((err = nm_generate_virtual_topology(node, uid, &dropped))) {
             if (fresh) {
                 nm_delete_child_locked(node, false);
                 nm_retire_node_locked(node);
@@ -2892,7 +2897,8 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         nm_publish_rules_locked(node, array, old);
     }
 
-    if (!attach_parent || !node->parent || rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)
+    if (!attach_parent || (!dropped && (!node->parent ||
+        rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)))
         nm_invalidate_cached_child(node->path, node->path_len);
     return 0;
 
