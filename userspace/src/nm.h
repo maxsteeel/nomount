@@ -883,13 +883,22 @@ static int nm_walk_add_retry(struct nm_walk *ctx)
     return 0;
 }
 
+static int nm_retry_cmp(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
 static int nm_retry_prefix(const struct nm_walk *ctx, const char *path, size_t len)
 {
-    for (int i = 0; i < ctx->nretry; i++) {
-        const char *p = ctx->retry_paths[i];
-        if (!strncmp(path, p, len) && (!p[len] || p[len] == '/')) return 1;
+    int lo = 0, hi = ctx->nretry;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (strncmp(ctx->retry_paths[mid], path, len) < 0) lo = mid + 1;
+        else hi = mid;
     }
-    return 0;
+    if (lo == ctx->nretry) return 0;
+    const char *p = ctx->retry_paths[lo];
+    return !strncmp(path, p, len) && (!p[len] || p[len] == '/');
 }
 
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
@@ -1076,6 +1085,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             rc = queue ? queue : flush;
             if (!rc && dup && !pass) write_strn(STDERR_FILENO, note, sizeof(note) - 1);
             if (rc || !is_load || !ctx.retry || pass) break;
+            if (ctx.nretry > 1)
+                qsort(ctx.retry_paths, (size_t)ctx.nretry, sizeof(*ctx.retry_paths), nm_retry_cmp);
         }
     } else if (!rc) rc = -ENOTDIR;
     for (int i = 0; i < ctx.nretry; i++) free(ctx.retry_paths[i]);
