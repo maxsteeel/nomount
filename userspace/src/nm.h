@@ -733,10 +733,14 @@ static int nm_read_module_name(const char *prop_path, char *name_out, size_t nam
     return 0;
 }
 
-static int nm_dir_exists(const char *path) {
+static int nm_dir_exists_at(int parent_fd, const char *path) {
     struct stat st;
-    if (stat(path, &st)) return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ? 0 : -errno;
+    if (fstatat(parent_fd, path, &st, 0)) return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ? 0 : -errno;
     return S_ISDIR(st.st_mode);
+}
+
+static int nm_dir_exists(const char *path) {
+    return nm_dir_exists_at(AT_FDCWD, path);
 }
 
 static int nm_next_partition(const char **targets, char *part) {
@@ -792,9 +796,13 @@ static int nm_marker(int fd, const char *name) {
     return !S_ISDIR(st.st_mode);
 }
 
+enum { NM_SCAN_NAMES = 512, NM_SCAN_TYPES = 16 };
+
 struct nm_scan {
     char *names;
     unsigned char *types;
+    char local_names[NM_SCAN_NAMES];
+    unsigned char local_types[NM_SCAN_TYPES];
     unsigned int count, cap;
     size_t used, size;
 };
@@ -824,14 +832,22 @@ static int nm_scan_dir(DIR *d, struct nm_scan *s, int *has_remove, int *has_repl
         if (s->used + n > s->size) {
             size_t size = s->size ?: 512;
             while (size < s->used + n) size <<= 1;
-            char *p = realloc(s->names, size);
+            char *p;
+            if (s->names == s->local_names) {
+                p = malloc(size);
+                if (p) memcpy(p, s->names, s->used);
+            } else p = realloc(s->names, size);
             if (!p) return -ENOMEM;
             s->names = p;
             s->size = size;
         }
         if (s->count == s->cap) {
             unsigned int cap = s->cap ? s->cap * 2 : 16;
-            unsigned char *p = realloc(s->types, cap);
+            unsigned char *p;
+            if (s->types == s->local_types) {
+                p = malloc(cap);
+                if (p) memcpy(p, s->types, s->count);
+            } else p = realloc(s->types, cap);
             if (!p) return -ENOMEM;
             s->types = p;
             s->cap = cap;
@@ -878,7 +894,6 @@ static int nm_retry_prefix(const struct nm_walk *ctx, const char *path, size_t l
 
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
                            unsigned char type, const struct nm_ancestor *parent) {
-    struct nm_scan scan = { 0 };
     struct stat st;
     int rc = 0;
     int resolved_link = 0;
@@ -916,6 +931,13 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         ctx->retry_full = saved_retry_full;
         return -errno;
     }
+    struct nm_scan scan;
+    scan.names = scan.local_names;
+    scan.types = scan.local_types;
+    scan.count = 0;
+    scan.cap = NM_SCAN_TYPES;
+    scan.used = 0;
+    scan.size = NM_SCAN_NAMES;
     if (fstat(dirfd(d), &st)) { rc = -errno; goto done; }
     struct nm_ancestor here = { parent, st.st_dev, st.st_ino };
     for (const struct nm_ancestor *a = parent; a; a = a->parent)
@@ -934,8 +956,14 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     const char *entry = scan.names;
     for (unsigned int i = 0; i < scan.count; i++, entry += strlen(entry) + 1) {
         if (scan.types[i] == DT_REG && ctx->catalog) continue;
+        if (scan.types[i] == DT_REG && ctx->retry_only && !ctx->retry_full) continue;
         rc = nm_append_name(ctx->path + len, sizeof(ctx->path) - len, entry);
         if (rc) break;
+        if (scan.types[i] == DT_REG && !ctx->catalog) {
+            if (strcmp(entry, ".replace") && strcmp(entry, ".remove")) nm_emit(ctx, 0);
+            ctx->path[len] = '\0';
+            continue;
+        }
         rc = nm_walk_module(ctx, dirfd(d), entry, scan.types[i], &here);
         if (rc == -ELOOP) {
             nm_warn_loop(ctx->path);
@@ -945,8 +973,8 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         if (rc) break;
     }
 done:
-    free(scan.names);
-    free(scan.types);
+    if (scan.names != scan.local_names) free(scan.names);
+    if (scan.types != scan.local_types) free(scan.types);
     closedir(d);
     ctx->retry_full = saved_retry_full;
     return rc;
@@ -1006,25 +1034,29 @@ static void nm_kmsg(const char *prio, const char *msg, const char *arg)
     list_flush(&out);
 }
 
-static int nm_module_skip_reason(const char *mod_path, const char *mod_name)
+static int nm_module_skip_reason_at(int root_fd, const char *mod_name)
 {
     char path[PATH_MAX];
 
     if (!strcmp(mod_name, "nomount")) return 1;
-    if (nm_path_join(path, sizeof(path), mod_path, "disable") == 0 && access(path, F_OK) == 0) return 2;
-    if (nm_path_join(path, sizeof(path), mod_path, "remove") == 0 && access(path, F_OK) == 0) return 3;
-    if (nm_path_join(path, sizeof(path), mod_path, "skip_mount") == 0 && access(path, F_OK) == 0) return 4;
+    if (nm_path_join(path, sizeof(path), mod_name, "disable") == 0 &&
+        faccessat(root_fd, path, F_OK, 0) == 0) return 2;
+    if (nm_path_join(path, sizeof(path), mod_name, "remove") == 0 &&
+        faccessat(root_fd, path, F_OK, 0) == 0) return 3;
+    if (nm_path_join(path, sizeof(path), mod_name, "skip_mount") == 0 &&
+        faccessat(root_fd, path, F_OK, 0) == 0) return 4;
     return 0;
 }
 
-static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, const char *targets, int is_load)
+static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, const char *targets, int is_load,
+                              int dir_verified)
 {
     static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
     struct nm_walk ctx = { .payload = payload };
     int rc = 0;
 
     if (!realpath(mod_path, ctx.path)) rc = -errno;
-    else if ((rc = nm_dir_exists(ctx.path)) > 0) {
+    else if (dir_verified || (rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
         payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
         for (int pass = 0; ; pass++) {
@@ -1079,7 +1111,6 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
             names[n][sizeof(names[n]) - 1] = '\0';
             n++;
         }
-        closedir(d);
 
         for (int i = 1; i < n; i++) {
             char tmp[256];
@@ -1102,12 +1133,12 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
                 continue;
             }
             {
-                int dir = nm_dir_exists(mod_path);
+                int dir = nm_dir_exists_at(dirfd(d), mod_name);
                 if (dir < 0) { status |= nm_error(mod_path, dir); continue; }
                 if (!dir) continue;
             }
             {
-                int skip = nm_module_skip_reason(mod_path, mod_name);
+                int skip = nm_module_skip_reason_at(dirfd(d), mod_name);
                 if (skip) {
                     nm_kmsg("<6>", "SKIPPED module ", mod_name);
                     continue;
@@ -1115,13 +1146,14 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
             }
 
             nm_kmsg("<6>", is_load ? "loading module " : "unloading module ", mod_name);
-            rc = nm_load_one_module(&ws->payload, mod_path, targets, is_load);
+            rc = nm_load_one_module(&ws->payload, mod_path, targets, is_load, 1);
             if (rc) {
                 nm_error(mod_path, rc);
                 nm_kmsg("<3>", is_load ? "failed loading module " : "failed unloading module ", mod_name);
                 status = 1;
             }
         }
+        closedir(d);
         free(names);
         nm_kmsg(status ? "<3>" : "<6>", status ? (is_load ? "Injection completed with errors." : "Module unload completed with errors.")
                                                    : (is_load ? "Injection completed" : "Module unload completed"), NULL);
@@ -1129,7 +1161,7 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
     }
 
     if (!args->mod_path) rc = -EINVAL;
-    else rc = nm_load_one_module(&ws->payload, args->mod_path, targets, is_load);
+    else rc = nm_load_one_module(&ws->payload, args->mod_path, targets, is_load, 0);
 
     if (rc) nm_error(is_load ? "module load" : "module unload", rc);
     {
