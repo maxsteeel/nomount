@@ -238,7 +238,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : &nm_file_fops;
 #endif
         inode->i_flags |= (r_inode->i_flags & (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY));
-        info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);
+        info->direct_ok = S_ISREG(inode->i_mode) &&
+                          inode->i_sb->s_magic != OVERLAYFS_SUPER_MAGIC &&
+                          nm_is_direct_fs_supported(r_inode->i_sb);
         nm_init_inode_secctx(inode, r_inode);
     } else {
         info->direct_ok = false;
@@ -1202,7 +1204,7 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    if ((r_inode = info->r_inode) && r_inode->i_nlink && nm_can_read_direct(inode, file, info, r_inode)) {
+    if ((r_inode = info->r_inode) && r_inode->i_nlink && nm_can_read_direct(file, info, r_inode)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
         return 0;
