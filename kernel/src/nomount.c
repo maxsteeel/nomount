@@ -224,7 +224,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
 #ifdef CONFIG_FS_POSIX_ACL
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
         inode->i_acl = inode->i_default_acl = ACL_DONT_CACHE;
+#endif
 #endif
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
@@ -416,7 +418,8 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
 
     if (!b_dir) return nm_drop_dentry(dentry, flags);
     backing_parent = pinfo->r_path.dentry;
-    if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
+    if ((READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE)) &&
+        !nm_backing_exact_names(b_dir))
         goto slow_lookup;
 
     if (flags & LOOKUP_RCU) mask |= MAY_NOT_BLOCK;
@@ -1442,12 +1445,19 @@ static struct posix_acl *nm_get_inode_acl(struct inode *inode, int type
 #endif
                                          )
 {
-    struct nm_inode_info *info;
+    struct nm_inode_info *info = READ_ONCE(inode->i_private);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-    if (rcu) return ERR_PTR(-ECHILD);
+    if (rcu) {
+        struct inode *r = info ? READ_ONCE(info->r_inode) : NULL;
+        struct posix_acl *acl;
+
+        if (!r) return NULL;
+        acl = get_cached_acl_rcu(r, type);
+        if (!is_uncached_acl(acl)) return acl;
+        return IS_POSIXACL(r) ? ERR_PTR(-ECHILD) : NULL;
+    }
 #endif
-    info = inode->i_private;
     if (!info || !info->r_inode) return NULL;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
     return get_inode_acl(info->r_inode, type);
