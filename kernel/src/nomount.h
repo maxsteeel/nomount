@@ -375,6 +375,9 @@ struct nm_del_hdr {
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
+#ifndef IS_CASEFOLDED
+# define IS_CASEFOLDED(inode) false
+#endif
 
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
@@ -529,6 +532,12 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
         || m == EROFS_SUPER_MAGIC_V1
 #endif
         || m == RAMFS_MAGIC;
+}
+
+static inline bool nm_backing_exact_names(struct inode *dir)
+{
+    unsigned long m = dir->i_sb->s_magic;
+    return (m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && !IS_CASEFOLDED(dir);
 }
 
 static bool nm_can_read_direct(struct file *file, struct nm_inode_info *info, struct inode *r_inode)
