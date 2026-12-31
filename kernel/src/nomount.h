@@ -138,9 +138,12 @@ struct nm_rule_array {
     struct nm_rule rules[];
 };
 
+struct nm_proxy_index;
+
 struct nm_node {
     struct nm_rule_array __rcu *rules;
     struct nm_child_array __rcu *children;
+    struct nm_proxy_index __rcu *proxy;
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
@@ -156,6 +159,18 @@ struct nm_node {
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
+};
+
+struct nm_proxy_entry {
+    struct nm_node *node;
+    u32 hash;
+};
+
+struct nm_proxy_index {
+    struct rcu_head rcu;
+    int count;
+    u64 bloom[2];
+    struct nm_proxy_entry entries[];
 };
 
 struct nm_rule_info {
