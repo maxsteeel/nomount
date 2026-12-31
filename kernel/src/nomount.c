@@ -224,7 +224,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
 #ifdef CONFIG_FS_POSIX_ACL
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
         inode->i_acl = inode->i_default_acl = ACL_DONT_CACHE;
+#endif
 #endif
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
